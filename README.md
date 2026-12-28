@@ -1,0 +1,63 @@
+# Fitbit Air MCP
+
+A read-only MCP server for your own Fitbit data. It runs on Vercel and works with Claude, ChatGPT and other MCP clients.
+
+It uses the Google Health API, which replaced the Fitbit Web API in 2026. You sign in with Google, and only the accounts in `ALLOWED_EMAIL` get in. There is no database: tokens are encrypted and held by your chat app.
+
+## Tools
+
+| Tool | Gives you |
+| --- | --- |
+| `get_daily_summary` | Steps, distance, calories, zone minutes, sleep, resting HR, HRV, SpO2, breathing rate, skin temperature, per day |
+| `get_sleep` | Bedtime, wake time and stages |
+| `get_workouts` | Exercise sessions |
+| `get_heart_rate` | Heart rate through one day |
+| `get_raw_data` | Raw readings of one type |
+
+## Setup
+
+### 1. Deploy to Vercel
+
+Push this folder to a private GitHub repo and import it in Vercel. Leave the framework as "Other". Note your production address, such as `https://fitbit-air-mcp.vercel.app`.
+
+### 2. Set up Google Cloud
+
+Use the same personal Google account that your Fitbit uses. Workspace accounts are not supported.
+
+1. Create a project and enable the [Google Health API](https://console.developers.google.com/apis/library/health.googleapis.com).
+2. Set up the consent screen with user type **External**.
+3. On [Data Access](https://console.developers.google.com/auth/scopes), add the three Google Health read-only scopes: activity and fitness, health metrics and measurements, and sleep.
+4. On [Audience](https://console.developers.google.com/auth/audience), add your email as a test user.
+5. In [Credentials](https://console.developers.google.com/apis/credentials), create an OAuth client of type **Web application**. Add this redirect URI, using your own address: `https://YOUR-APP.vercel.app/callback`
+
+In **Testing** status, Google ends the login every 7 days and you have to reconnect. To avoid that, publish the app to **In production** on the Audience page. You will see an "unverified app" warning when you sign in to your own app.
+
+### 3. Add environment variables in Vercel
+
+Add everything in `.env.example`, then redeploy. Create `AUTH_SECRET` with `openssl rand -base64 32`.
+
+### 4. Check it
+
+Open `https://YOUR-APP.vercel.app/.well-known/oauth-authorization-server`. You should see JSON containing your address. If you see a Vercel login page, turn off Deployment Protection for production.
+
+### 5. Connect
+
+Add `https://YOUR-APP.vercel.app/mcp` as a connector:
+
+- **Claude:** Settings > Connectors > Add custom connector. Leave the client ID and secret empty.
+- **ChatGPT:** turn on Developer mode in the settings on the web, then add it as a custom app with OAuth. Availability depends on your plan.
+
+Then ask something like "How did I sleep this week compared with my resting heart rate?"
+
+## Good to know
+
+- Data is as fresh as the last sync from the Google Health app on your phone.
+- To log every client out, change `AUTH_SECRET`. You can also remove access in your Google account.
+- Clients other than Claude, ChatGPT and localhost need their redirect address in `EXTRA_REDIRECT_URIS` (comma-separated).
+- Your chat app receives the health data it asks for, so its privacy terms apply.
+
+## Development
+
+    npm install
+    npm run typecheck
+    npm test

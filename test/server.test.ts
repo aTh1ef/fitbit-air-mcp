@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { beforeEach, test } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { UnsecuredJWT } from "jose";
+import app from "../api/index.js";
+import { localMidnight } from "../src/health.js";
+
+Object.assign(process.env, {
+  GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsecret", AUTH_SECRET: "test-secret",
+  ALLOWED_EMAIL: "me@gmail.com", TIMEZONE: "Asia/Dubai",
+});
+const BASE = "https://fit.example.com";
+const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
+let email: string, refreshFails: boolean, calls: { url: URL; body: any }[];
+beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; });
+
+const D = (day: number) => ({ year: 2026, month: 12, day });
+const at = (day: number, hours: number, minutes = 0) => ({ date: D(day), time: { hours, minutes } });
+
+// Fake Google. Everything else goes to the app itself.
+globalThis.fetch = (async (input: any, init?: any) => {
+  const req = new Request(input, init);
+  const url = new URL(req.url);
+  if (url.origin === BASE) return app.fetch(req);
+  if (url.href === "https://oauth2.googleapis.com/token") {
+    const p = new URLSearchParams(await req.text());
+    if (p.get("grant_type") === "refresh_token")
+      return refreshFails ? Response.json({ error: "invalid_grant" }, { status: 400 })
+        : Response.json({ access_token: "g-access", expires_in: 3600 });
+    assert.equal(p.get("redirect_uri"), `${BASE}/callback`);
+    return Response.json({ refresh_token: "g-refresh", id_token: new UnsecuredJWT({ email, email_verified: true }).encode() });
+  }
+  assert.equal(url.origin, "https://health.googleapis.com");
+  assert.equal(req.headers.get("authorization"), "Bearer g-access");
+  const body = req.method === "POST" ? await req.json() : null;
+  calls.push({ url, body });
+  const [, type, op] = /dataTypes\/([\w-]+)\/dataPoints:(\w+)/.exec(url.pathname)!;
+  if (op === "rollUp") return Response.json({ rollupDataPoints: [{ startTime: "2026-12-26T20:00:00Z", heartRate: { beatsPerMinuteAvg: 61.234, beatsPerMinuteMin: 55, beatsPerMinuteMax: 70 } }] });
+  if (op === "dailyRollUp") {
+    const v: any = { steps: { countSum: "8123" }, distance: { millimetersSum: "6200000" }, "total-calories": { kcalSum: 2210.4 }, "active-zone-minutes": { sumInCardioHeartZone: "10", sumInFatBurnHeartZone: "5" } };
+    const k: any = { "total-calories": "totalCalories", "active-zone-minutes": "activeZoneMinutes" };
+    return Response.json({ rollupDataPoints: [{ civilStartTime: { date: D(27) }, [k[type] ?? type]: v[type] }] });
+  }
+  if (type === "daily-resting-heart-rate") return Response.json({ dataPoints: [{ dailyRestingHeartRate: { date: D(27), beatsPerMinute: "58" } }] });
+  if (type === "daily-oxygen-saturation") return Response.json({ error: { message: "no scope" } }, { status: 403 });
+  if (type === "sleep") return Response.json({ dataPoints: [{ sleep: { interval: { civilStartTime: at(26, 23, 40), civilEndTime: at(27, 7, 5) }, summary: { minutesAsleep: "400", minutesAwake: "45", stagesSummary: [{ type: "DEEP", minutes: "80" }] } } }] });
+  if (type === "exercise") return Response.json({ dataPoints: [{ exercise: { displayName: "Running", exerciseType: "RUNNING", activeDuration: "1800s", interval: { civilStartTime: at(27, 18) }, metricsSummary: { distanceMillimeters: 5000000, averageHeartRateBeatsPerMinute: "150" } } }] });
+  return Response.json({ dataPoints: [] });
+}) as typeof fetch;
+
+const post = (path: string, body: Record<string, string>) =>
+  fetch(`${BASE}${path}`, { method: "POST", body: new URLSearchParams(body) });
+const register = (uri: string) =>
+  fetch(`${BASE}/register`, { method: "POST", body: JSON.stringify({ redirect_uris: [uri] }) });
+
+async function login() {
+  const verifier = randomBytes(32).toString("base64url");
+  const { client_id } = await (await register(CLAUDE)).json() as any;
+  const q = new URLSearchParams({ response_type: "code", client_id, redirect_uri: CLAUDE, state: "xyz", code_challenge_method: "S256", resource: `${BASE}/mcp`, code_challenge: createHash("sha256").update(verifier).digest("base64url") });
+  const google = new URL((await fetch(`${BASE}/authorize?${q}`, { redirect: "manual" })).headers.get("location")!);
+  assert.equal(google.origin, "https://accounts.google.com");
+  const cb = await fetch(`${BASE}/callback?${new URLSearchParams({ code: "gcode", state: google.searchParams.get("state")! })}`);
+  if (cb.status !== 302) return { status: cb.status } as any;
+  const back = new URL(cb.headers.get("location")!);
+  assert.equal(back.origin + back.pathname, CLAUDE);
+  assert.equal(back.searchParams.get("state"), "xyz");
+  const code = back.searchParams.get("code")!;
+  const exchange = (v: string) => post("/token", { grant_type: "authorization_code", client_id, code, redirect_uri: CLAUDE, code_verifier: v });
+  assert.equal((await exchange("wrong")).status, 400);
+  return { status: 200, client_id, code, tokens: await (await exchange(verifier)).json() };
+}
+const mcp = (bearer?: string) => fetch(`${BASE}/mcp`, { method: "POST", body: "{}", headers: bearer ? { authorization: `Bearer ${bearer}` } : {} });
+
+test("no token gives a 401 that points to the login details", async () => {
+  const r = await mcp();
+  assert.equal(r.status, 401);
+  const url = /resource_metadata="(.+?)"/.exec(r.headers.get("www-authenticate")!)![1];
+  const meta = await (await fetch(url)).json() as any;
+  assert.equal(meta.resource, `${BASE}/mcp`);
+  const as = await (await fetch(`${meta.authorization_servers[0]}/.well-known/oauth-authorization-server`)).json() as any;
+  assert.equal(as.issuer, BASE);
+});
+
+test("only known redirect addresses can register", async () => {
+  for (const ok of [CLAUDE, "https://chatgpt.com/connector/oauth/abc", "https://chatgpt.com/connector_platform_oauth_redirect", "http://localhost:3118/callback"])
+    assert.equal((await register(ok)).status, 201, ok);
+  for (const bad of ["https://evil.com/cb", "https://claude.ai.evil.com/api/mcp/auth_callback", "https://claude.ai/other", "http://evil.com/", "javascript:alert(1)", "https://chatgpt.com/connector/oauth/../../x"])
+    assert.equal((await register(bad)).status, 400, bad);
+});
+
+test("another Google account is refused", async () => {
+  email = "stranger@gmail.com";
+  assert.equal((await login()).status, 403);
+});
+
+test("tokens refresh, and cannot stand in for each other", async () => {
+  const { tokens, client_id, code } = await login();
+  const refresh = () => post("/token", { grant_type: "refresh_token", client_id, refresh_token: tokens.refresh_token });
+  assert.ok((await (await refresh()).json() as any).access_token);
+  assert.equal((await mcp(tokens.refresh_token)).status, 401);
+  assert.equal((await mcp(code)).status, 401);
+  refreshFails = true;
+  const r = await refresh();
+  assert.equal(r.status, 400);
+  assert.equal((await r.json() as any).error, "invalid_grant");
+  process.env.ALLOWED_EMAIL = "other@gmail.com";
+  assert.equal((await mcp(tokens.access_token)).status, 401);
+  process.env.ALLOWED_EMAIL = "me@gmail.com";
+});
+
+test("a real MCP client can use every tool", async () => {
+  const { tokens } = await login();
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), { requestInit: { headers: { authorization: `Bearer ${tokens.access_token}` } } }));
+  assert.equal((await client.listTools()).tools.length, 5);
+  const run = async (name: string, args = {}) => {
+    const r: any = await client.callTool({ name, arguments: args });
+    return { error: r.isError, text: r.content[0].text, get data() { return JSON.parse(r.content[0].text); } };
+  };
+  const days = { start_date: "2026-12-08", end_date: "2026-12-27" };
+
+  const s = (await run("get_daily_summary", days)).data;
+  assert.equal(s.days.length, 20);
+  assert.deepEqual(s.days.at(-1), { date: "2026-12-27", steps: 8123, distance_km: 6.2, calories_kcal: 2210.4, active_zone_minutes: 15, resting_hr_bpm: 58, minutes_asleep: 400 });
+  assert.match(s.unavailable.spo2, /403/);
+  const cal = calls.filter((c) => c.url.pathname.includes("total-calories"));
+  assert.deepEqual(cal.map((c) => [c.body.range.start.date.day, c.body.range.end.date.day]), [[8, 22], [22, 28]]);
+  assert.ok(calls.some((c) => c.url.searchParams.get("filter") === 'daily_resting_heart_rate.date >= "2026-12-08" AND daily_resting_heart_rate.date < "2026-12-28"'));
+
+  assert.equal((await run("get_sleep", days)).data.sleep[0].fell_asleep, "2026-12-26 23:40");
+  const w = (await run("get_workouts", days)).data.workouts[0];
+  assert.deepEqual([w.duration_min, w.distance_km, w.avg_hr_bpm], [30, 5, 150]);
+  assert.deepEqual((await run("get_heart_rate", { date: "2026-12-27" })).data.heart_rate, [{ time: "00:00", avg: 61.23, min: 55, max: 70 }]);
+  assert.equal(calls.at(-1)!.body.range.startTime, "2026-12-26T20:00:00.000Z");
+  assert.equal((await run("get_raw_data", { data_type: "steps", start_date: "2026-12-27", end_date: "2026-12-27" })).data.data_type, "steps");
+  assert.match((await run("get_daily_summary", { start_date: "2026-01-01", end_date: "2026-12-27" })).text, /at most 90 days/);
+  assert.equal((await run("get_sleep", { start_date: "2026-02-31" })).error, true);
+  assert.equal((await run("get_daily_summary")).data.days.length, 7);
+});
+
+test("local midnight handles daylight saving", () => {
+  process.env.TIMEZONE = "Europe/London";
+  assert.equal(localMidnight("2026-03-30"), "2026-03-29T23:00:00.000Z");
+  assert.equal(localMidnight("2026-03-29"), "2026-03-29T00:00:00.000Z");
+  process.env.TIMEZONE = "Asia/Dubai";
+});
