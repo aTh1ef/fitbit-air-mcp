@@ -11,6 +11,9 @@ It uses the Google Health API, which replaced the Fitbit Web API in 2026. You si
 | `get_daily_summary` | Steps, distance, calories, zone minutes, sleep, resting HR, HRV, SpO2, breathing rate, skin temperature, per day |
 | `get_sleep` | Bedtime, wake time and stages |
 | `get_workouts` | Exercise sessions |
+| `get_workout_route` | GPS track of one workout |
+| `get_nutrition` | Food and water you logged, with daily totals |
+| `get_mindfulness` | Meditation and breathing sessions |
 | `get_heart_rate` | Heart rate through one day |
 | `get_raw_data` | Raw readings of one type |
 
@@ -26,7 +29,7 @@ Use the same personal Google account that your Fitbit uses. Workspace accounts a
 
 1. Create a project and enable the [Google Health API](https://console.developers.google.com/apis/library/health.googleapis.com).
 2. Set up the consent screen with user type **External**.
-3. On [Data Access](https://console.developers.google.com/auth/scopes), add the three Google Health read-only scopes: activity and fitness, health metrics and measurements, and sleep.
+3. On [Data Access](https://console.developers.google.com/auth/scopes), add these Google Health read-only scopes: activity and fitness, health metrics and measurements, sleep, nutrition, mindfulness, and location (exercise GPS). To leave one out, delete it from `SCOPES` in `src/oauth.ts` too.
 4. On [Audience](https://console.developers.google.com/auth/audience), add your email as a test user.
 5. In [Credentials](https://console.developers.google.com/apis/credentials), create an OAuth client of type **Web application**. Add this redirect URI, using your own address: `https://YOUR-APP.vercel.app/callback`
 

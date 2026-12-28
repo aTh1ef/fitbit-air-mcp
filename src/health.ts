@@ -1,5 +1,5 @@
 // Read-only client for the Google Health API v4, which serves Fitbit data.
-const API = "https://health.googleapis.com/v4/users/me/dataTypes";
+const HOST = "https://health.googleapis.com";
 
 export const TZ = () => process.env.TIMEZONE?.trim() || "Asia/Dubai";
 
@@ -47,19 +47,27 @@ const civil = (date: string) => {
   return { date: { year, month, day } };
 };
 const num = (v: unknown) => (v === undefined || v === null ? undefined : Math.round(Number(v) * 100) / 100);
+const grams = (q?: Json) => num(q?.grams);
 const camel = (s: string) => s.replace(/-(\w)/g, (_, c: string) => c.toUpperCase());
 
-async function call(token: string, path: string, body?: Json): Promise<Json> {
-  const res = await fetch(`${API}/${path}`, {
+async function send(token: string, path: string, body?: Json): Promise<Response> {
+  // Mindfulness sessions are only in Google's beta version of the API.
+  const version = path.startsWith("mindfulness-session/") ? "v4beta" : "v4";
+  const res = await fetch(`${HOST}/${version}/users/me/dataTypes/${path}`, {
     method: body ? "POST" : "GET",
     headers: { authorization: `Bearer ${token}`, ...(body && { "content-type": "application/json" }) },
     body: body && JSON.stringify(body),
     signal: AbortSignal.timeout(20_000),
   });
-  const data = (await res.json().catch(() => ({}))) as Json;
-  if (!res.ok) throw new Error(`Google Health API ${res.status}: ${data.error?.message ?? res.statusText}`);
-  return data;
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as Json;
+    const hint = res.status === 403 ? " (Reconnect and allow every permission on Google's screen.)" : "";
+    throw new Error(`Google Health API ${res.status}: ${data.error?.message ?? res.statusText}${hint}`);
+  }
+  return res;
 }
+
+const call = async (token: string, path: string, body?: Json) => (await (await send(token, path, body)).json()) as Json;
 
 /** Data points for a date range (end inclusive), merged across devices by Google. */
 export async function points(token: string, type: string, start: string, end: string, limit = 1000) {
@@ -75,7 +83,7 @@ export async function points(token: string, type: string, start: string, end: st
   do {
     const q = new URLSearchParams({ filter, pageSize: String(pageSize), ...(pageToken && { pageToken }) });
     const r = await call(token, `${type}/dataPoints:reconcile?${q}`);
-    for (const p of r.dataPoints ?? []) out.push(p[camel(type)] ?? p);
+    for (const p of r.dataPoints ?? []) out.push({ ...(p.dataPointName && { id: p.dataPointName.split("/").pop() }), ...(p[camel(type)] ?? p) });
     pageToken = r.nextPageToken ?? "";
   } while (pageToken && out.length < limit);
   return { points: out.slice(0, limit), truncated: out.length > limit || !!pageToken };
@@ -162,6 +170,8 @@ export async function workouts(token: string, start: string, end: string) {
     const m = e.metricsSummary ?? {};
     const seconds = e.activeDuration ? parseFloat(e.activeDuration) : (Date.parse(e.interval.endTime) - Date.parse(e.interval.startTime)) / 1000;
     return {
+      id: e.id,
+      has_gps: e.exerciseMetadata?.hasGps ?? false,
       name: e.displayName ?? e.exerciseType,
       type: e.exerciseType,
       start: clock(e.interval.civilStartTime) ?? e.interval.startTime,
@@ -190,4 +200,70 @@ export async function heartRate(token: string, date: string, minutes: number) {
       max: num(p.heartRate.beatsPerMinuteMax),
     }))
     .sort((a: Json, b: Json) => a.time.localeCompare(b.time));
+}
+
+export async function nutrition(token: string, start: string, end: string) {
+  const [food, water] = await Promise.all([points(token, "nutrition-log", start, end), points(token, "hydration-log", start, end)]);
+  const days: Record<string, Json> = {};
+  const add = (at: string, key: string, value?: number) => {
+    if (value === undefined) return;
+    const date = at.slice(0, 10);
+    const day = (days[date] ??= { date });
+    day[key] = num((day[key] ?? 0) + value);
+  };
+  const when = (x: Json): string => clock(x.interval.civilStartTime) ?? x.interval.startTime;
+  const foods = food.points.map((f) => {
+    const nutrients: Record<string, number | undefined> = Object.fromEntries(
+      (f.nutrients ?? []).map((n: Json) => [`${String(n.nutrient).toLowerCase()}_g`, grams(n.quantity)]),
+    );
+    const item = {
+      time: when(f),
+      meal: f.mealType?.toLowerCase(),
+      food: f.foodDisplayName,
+      calories_kcal: num(f.energy?.kcal),
+      carbs_g: grams(f.totalCarbohydrate),
+      fat_g: grams(f.totalFat),
+      ...nutrients,
+    };
+    add(item.time, "calories_eaten_kcal", item.calories_kcal);
+    add(item.time, "carbs_g", item.carbs_g);
+    add(item.time, "fat_g", item.fat_g);
+    add(item.time, "protein_g", nutrients.protein_g);
+    return item;
+  });
+  for (const w of water.points) add(when(w), "water_ml", num(w.amountConsumed?.milliliters));
+  return {
+    daily_totals: Object.values(days).sort((a, b) => a.date.localeCompare(b.date)),
+    foods,
+    ...((food.truncated || water.truncated) && { truncated: "Too many entries. Ask for fewer days." }),
+  };
+}
+
+export async function mindfulness(token: string, start: string, end: string) {
+  const { points: list } = await points(token, "mindfulness-session", start, end);
+  return list.map((s) => ({
+    start: clock(s.interval.civilStartTime) ?? s.interval.startTime,
+    duration_min: num((Date.parse(s.interval.endTime) - Date.parse(s.interval.startTime)) / 60_000),
+    paused: s.pauseIntervals?.length ? true : undefined,
+    hr_start_bpm: num(s.heartRateSummary?.startBeatsPerMinute),
+    hr_avg_bpm: num(s.heartRateSummary?.averageBeatsPerMinute),
+    hr_end_bpm: num(s.heartRateSummary?.endBeatsPerMinute),
+  }));
+}
+
+/** GPS track of one workout, thinned out evenly to at most maxPoints. */
+export async function route(token: string, id: string, maxPoints: number) {
+  const tcx = await (await send(token, `exercise/dataPoints/${id}:exportExerciseTcx?alt=media`)).text();
+  const track = [...tcx.matchAll(/<Trackpoint>([\s\S]*?)<\/Trackpoint>/g)].flatMap(([, x]) => {
+    const get = (tag: string) => new RegExp(`<${tag}>\\s*([^<]+?)\\s*</${tag}>`).exec(x)?.[1];
+    const lat = get("LatitudeDegrees");
+    const lon = get("LongitudeDegrees");
+    if (!lat || !lon) return [];
+    const hr = /<HeartRateBpm[^>]*>\s*<Value>\s*(\d+)/.exec(x)?.[1];
+    return [{ time: get("Time"), lat: Number(lat), lon: Number(lon), altitude_m: num(get("AltitudeMeters")), distance_m: num(get("DistanceMeters")), hr_bpm: num(hr) }];
+  });
+  if (!track.length) return { route: [], note: "This workout has no GPS track." };
+  const n = Math.min(maxPoints, track.length);
+  const picked = Array.from({ length: n }, (_, i) => track[Math.round((i * (track.length - 1)) / (n - 1))]);
+  return { recorded_points: track.length, route: picked };
 }

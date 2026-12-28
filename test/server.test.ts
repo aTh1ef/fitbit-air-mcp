@@ -36,6 +36,11 @@ globalThis.fetch = (async (input: any, init?: any) => {
   assert.equal(req.headers.get("authorization"), "Bearer g-access");
   const body = req.method === "POST" ? await req.json() : null;
   calls.push({ url, body });
+  if (url.pathname.endsWith("/exercise/dataPoints/123:exportExerciseTcx")) {
+    assert.equal(url.searchParams.get("alt"), "media");
+    const pt = (i: number) => `<Trackpoint><Time>t${i}</Time><Position><LatitudeDegrees>25.${i}</LatitudeDegrees><LongitudeDegrees>55.${i}</LongitudeDegrees></Position><AltitudeMeters>${i}</AltitudeMeters><HeartRateBpm xsi:type="x"><Value>14${i}</Value></HeartRateBpm></Trackpoint>`;
+    return new Response(`<Track>${[1, 2, 3, 4, 5].map(pt).join("\n")}<Trackpoint><Time>x</Time></Trackpoint></Track>`);
+  }
   const [, type, op] = /dataTypes\/([\w-]+)\/dataPoints:(\w+)/.exec(url.pathname)!;
   if (op === "rollUp") return Response.json({ rollupDataPoints: [{ startTime: "2026-12-26T20:00:00Z", heartRate: { beatsPerMinuteAvg: 61.234, beatsPerMinuteMin: 55, beatsPerMinuteMax: 70 } }] });
   if (op === "dailyRollUp") {
@@ -46,7 +51,11 @@ globalThis.fetch = (async (input: any, init?: any) => {
   if (type === "daily-resting-heart-rate") return Response.json({ dataPoints: [{ dailyRestingHeartRate: { date: D(27), beatsPerMinute: "58" } }] });
   if (type === "daily-oxygen-saturation") return Response.json({ error: { message: "no scope" } }, { status: 403 });
   if (type === "sleep") return Response.json({ dataPoints: [{ sleep: { interval: { civilStartTime: at(26, 23, 40), civilEndTime: at(27, 7, 5) }, summary: { minutesAsleep: "400", minutesAwake: "45", stagesSummary: [{ type: "DEEP", minutes: "80" }] } } }] });
-  if (type === "exercise") return Response.json({ dataPoints: [{ exercise: { displayName: "Running", exerciseType: "RUNNING", activeDuration: "1800s", interval: { civilStartTime: at(27, 18) }, metricsSummary: { distanceMillimeters: 5000000, averageHeartRateBeatsPerMinute: "150" } } }] });
+  assert.equal(url.pathname.startsWith("/v4beta/"), type === "mindfulness-session");
+  if (type === "nutrition-log") return Response.json({ dataPoints: ["300", "250.5"].map((kcal) => ({ nutritionLog: { interval: { civilStartTime: at(27, 13) }, mealType: "LUNCH", foodDisplayName: "Rice", energy: { kcal: Number(kcal) }, totalCarbohydrate: { grams: 40 }, nutrients: [{ nutrient: "PROTEIN", quantity: { grams: 6 } }] } })) });
+  if (type === "hydration-log") return Response.json({ dataPoints: [{ hydrationLog: { interval: { civilStartTime: at(27, 9) }, amountConsumed: { milliliters: 500 } } }] });
+  if (type === "mindfulness-session") return Response.json({ dataPoints: [{ mindfulnessSession: { interval: { startTime: "2026-12-27T05:00:00Z", endTime: "2026-12-27T05:10:00Z" }, heartRateSummary: { startBeatsPerMinute: "72", averageBeatsPerMinute: "68", endBeatsPerMinute: "64" } } }] });
+  if (type === "exercise") return Response.json({ dataPoints: [{ dataPointName: "users/me/dataTypes/exercise/dataPoints/123", exercise: { exerciseMetadata: { hasGps: true }, displayName: "Running", exerciseType: "RUNNING", activeDuration: "1800s", interval: { civilStartTime: at(27, 18) }, metricsSummary: { distanceMillimeters: 5000000, averageHeartRateBeatsPerMinute: "150" } } }] });
   return Response.json({ dataPoints: [] });
 }) as typeof fetch;
 
@@ -61,6 +70,7 @@ async function login() {
   const q = new URLSearchParams({ response_type: "code", client_id, redirect_uri: CLAUDE, state: "xyz", code_challenge_method: "S256", resource: `${BASE}/mcp`, code_challenge: createHash("sha256").update(verifier).digest("base64url") });
   const google = new URL((await fetch(`${BASE}/authorize?${q}`, { redirect: "manual" })).headers.get("location")!);
   assert.equal(google.origin, "https://accounts.google.com");
+  for (const s of ["nutrition", "mindfulness", "location", "sleep"]) assert.ok(google.searchParams.get("scope")!.includes(`googlehealth.${s}.readonly`));
   const cb = await fetch(`${BASE}/callback?${new URLSearchParams({ code: "gcode", state: google.searchParams.get("state")! })}`);
   if (cb.status !== 302) return { status: cb.status } as any;
   const back = new URL(cb.headers.get("location")!);
@@ -114,7 +124,7 @@ test("a real MCP client can use every tool", async () => {
   const { tokens } = await login();
   const client = new Client({ name: "test", version: "1" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), { requestInit: { headers: { authorization: `Bearer ${tokens.access_token}` } } }));
-  assert.equal((await client.listTools()).tools.length, 5);
+  assert.equal((await client.listTools()).tools.length, 8);
   const run = async (name: string, args = {}) => {
     const r: any = await client.callTool({ name, arguments: args });
     return { error: r.isError, text: r.content[0].text, get data() { return JSON.parse(r.content[0].text); } };
@@ -131,6 +141,14 @@ test("a real MCP client can use every tool", async () => {
 
   assert.equal((await run("get_sleep", days)).data.sleep[0].fell_asleep, "2026-12-26 23:40");
   const w = (await run("get_workouts", days)).data.workouts[0];
+  assert.deepEqual([w.id, w.has_gps], ["123", true]);
+  const gps = (await run("get_workout_route", { workout_id: w.id, max_points: 3 })).data;
+  assert.equal(gps.recorded_points, 5);
+  assert.deepEqual(gps.route.map((p: any) => [p.lat, p.hr_bpm]), [[25.1, 141], [25.3, 143], [25.5, 145]]);
+  assert.equal((await run("get_workout_route", { workout_id: "../steps" })).error, true);
+  const food = (await run("get_nutrition", days)).data;
+  assert.deepEqual(food.daily_totals, [{ date: "2026-12-27", calories_eaten_kcal: 550.5, carbs_g: 80, protein_g: 12, water_ml: 500 }]);
+  assert.deepEqual((await run("get_mindfulness", days)).data.sessions, [{ start: "2026-12-27T05:00:00Z", duration_min: 10, hr_start_bpm: 72, hr_avg_bpm: 68, hr_end_bpm: 64 }]);
   assert.deepEqual([w.duration_min, w.distance_km, w.avg_hr_bpm], [30, 5, 150]);
   assert.deepEqual((await run("get_heart_rate", { date: "2026-12-27" })).data.heart_rate, [{ time: "00:00", avg: 61.23, min: 55, max: 70 }]);
   assert.equal(calls.at(-1)!.body.range.startTime, "2026-12-26T20:00:00.000Z");

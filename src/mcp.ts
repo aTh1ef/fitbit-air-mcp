@@ -52,7 +52,7 @@ function build(token: string): McpServer {
 
   server.registerTool("get_workouts", {
     title: "Workouts",
-    description: "Each exercise session with duration, distance, calories and average heart rate. Up to 90 days.",
+    description: "Each exercise session with id, duration, distance, calories and average heart rate. Up to 90 days.",
     inputSchema: range, annotations: readOnly,
   }, (a) => reply(async () => { const { start, end } = resolve(a, 90); return { workouts: await health.workouts(token, start, end) }; }));
 
@@ -65,6 +65,28 @@ function build(token: string): McpServer {
     },
     annotations: readOnly,
   }, (a) => reply(async () => { const d = a.date ?? health.today(); return { date: d, heart_rate: await health.heartRate(token, d, a.window_minutes) }; }));
+
+  server.registerTool("get_workout_route", {
+    title: "Workout route",
+    description: "GPS track of one workout: position, altitude, distance and heart rate. This is exact location data, so use it only when the user asks about a route, pace along it, or place. Take the id from get_workouts, where has_gps is true.",
+    inputSchema: {
+      workout_id: z.string().regex(/^[\w-]{1,63}$/),
+      max_points: z.number().int().min(2).max(500).default(100),
+    },
+    annotations: readOnly,
+  }, (a) => reply(() => health.route(token, a.workout_id, a.max_points)));
+
+  server.registerTool("get_nutrition", {
+    title: "Food and water",
+    description: "Food and water the user logged by hand, with totals per day. Only covers what was logged, so a low total may mean missing entries. Up to 31 days.",
+    inputSchema: range, annotations: readOnly,
+  }, (a) => reply(async () => { const { start, end } = resolve(a, 31); return health.nutrition(token, start, end); }));
+
+  server.registerTool("get_mindfulness", {
+    title: "Mindfulness",
+    description: "Meditation and guided breathing sessions with duration and heart rate at the start and end. Up to 90 days.",
+    inputSchema: range, annotations: readOnly,
+  }, (a) => reply(async () => { const { start, end } = resolve(a, 90); return { sessions: await health.mindfulness(token, start, end) }; }));
 
   server.registerTool("get_raw_data", {
     title: "Raw data",
