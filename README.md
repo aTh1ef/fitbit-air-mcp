@@ -1,6 +1,6 @@
 # Fitbit Air MCP
 
-A read-only MCP server for your own Fitbit data. It runs on Vercel and works with Claude, ChatGPT and other MCP clients.
+An MCP server for your own Fitbit data. It reads your data, and logs food and water. It runs on Vercel and works with Claude, ChatGPT and other MCP clients.
 
 It uses the Google Health API, which replaced the Fitbit Web API in 2026. You sign in with Google, and only the accounts in `ALLOWED_EMAIL` get in. There is no database: tokens are encrypted and held by your chat app.
 
@@ -15,7 +15,10 @@ It uses the Google Health API, which replaced the Fitbit Web API in 2026. You si
 | `get_nutrition` | Food and water you logged, with daily totals |
 | `get_mindfulness` | Meditation and breathing sessions |
 | `get_heart_rate` | Heart rate through one day |
+| `get_hourly_activity` | Steps, distance and calories per hour |
 | `get_raw_data` | Raw readings of one type |
+| `log_food`, `log_water` | Save a meal or a drink. Send a photo and your chat app estimates the calories |
+| `edit_food_log`, `edit_water_log`, `delete_log` | Correct or undo entries logged here |
 
 ## Setup
 
@@ -29,7 +32,7 @@ Use the same personal Google account that your Fitbit uses. Workspace accounts a
 
 1. Create a project and enable the [Google Health API](https://console.developers.google.com/apis/library/health.googleapis.com).
 2. Set up the consent screen with user type **External**.
-3. On [Data Access](https://console.developers.google.com/auth/scopes), add these Google Health read-only scopes: activity and fitness, health metrics and measurements, sleep, nutrition, mindfulness, and location (exercise GPS). To leave one out, delete it from `SCOPES` in `src/oauth.ts` too.
+3. On [Data Access](https://console.developers.google.com/auth/scopes), add these Google Health read-only scopes: activity and fitness, health metrics and measurements, sleep, nutrition, mindfulness, location (exercise GPS), and nutrition **write-only** for logging. To leave one out, delete it from `src/oauth.ts` too.
 4. On [Audience](https://console.developers.google.com/auth/audience), add your email as a test user.
 5. In [Credentials](https://console.developers.google.com/apis/credentials), create an OAuth client of type **Web application**. Add this redirect URI, using your own address: `https://YOUR-APP.vercel.app/callback`
 
@@ -54,6 +57,8 @@ Then ask something like "How did I sleep this week compared with my resting hear
 
 ## Good to know
 
+- Calories from a photo are estimates. Large portions and hidden oil are easy to get wrong.
+- Only entries this server created can be changed or deleted. To turn logging off, set `READ_ONLY=true` in Vercel, redeploy and reconnect.
 - Data is as fresh as the last sync from the Google Health app on your phone.
 - To log every client out, change `AUTH_SECRET`. You can also remove access in your Google account.
 - Clients other than Claude, ChatGPT and localhost need their redirect address in `EXTRA_REDIRECT_URIS` (comma-separated).

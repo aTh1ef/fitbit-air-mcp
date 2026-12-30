@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { EncryptJWT, decodeJwt, jwtDecrypt } from "jose";
 
-const SCOPES = [
+const READ_SCOPES = [
   "openid",
   "email",
   "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
@@ -13,7 +13,12 @@ const SCOPES = [
   "https://www.googleapis.com/auth/googlehealth.nutrition.readonly",
   "https://www.googleapis.com/auth/googlehealth.mindfulness.readonly",
   "https://www.googleapis.com/auth/googlehealth.location.readonly",
-].join(" ");
+];
+const WRITE_SCOPES = ["https://www.googleapis.com/auth/googlehealth.nutrition.writeonly"];
+
+/** READ_ONLY=true in the environment removes every tool that changes data. */
+export const readOnlyMode = () => /^(1|true|yes)$/i.test(process.env.READ_ONLY?.trim() ?? "");
+const scopes = () => [...READ_SCOPES, ...(readOnlyMode() ? [] : WRITE_SCOPES)].join(" ");
 
 type Kind = "client" | "state" | "code" | "access" | "refresh";
 type Claims = Record<string, unknown>;
@@ -139,7 +144,7 @@ export async function authorize(req: Request): Promise<Response> {
     client_id: env("GOOGLE_CLIENT_ID"),
     redirect_uri: `${base}/callback`,
     response_type: "code",
-    scope: SCOPES,
+    scope: scopes(),
     access_type: "offline", // needed for a refresh token
     prompt: "consent",
     state,

@@ -14,7 +14,8 @@ Object.assign(process.env, {
 const BASE = "https://fit.example.com";
 const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
 let email: string, refreshFails: boolean, calls: { url: URL; body: any }[];
-beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; });
+let store: Map<string, any>, failOn: (method: string, path: string, body: any) => Response | void;
+beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; delete process.env.READ_ONLY; });
 
 const D = (day: number) => ({ year: 2026, month: 12, day });
 const at = (day: number, hours: number, minutes = 0) => ({ date: D(day), time: { hours, minutes } });
@@ -34,19 +35,44 @@ globalThis.fetch = (async (input: any, init?: any) => {
   }
   assert.equal(url.origin, "https://health.googleapis.com");
   assert.equal(req.headers.get("authorization"), "Bearer g-access");
-  const body = req.method === "POST" ? await req.json() : null;
+  const body = ["POST", "PATCH"].includes(req.method) ? await req.json() : null;
   calls.push({ url, body });
+  const failed = failOn(req.method, url.pathname, body);
+  if (failed) return failed;
+  const log = /^\/v4\/users\/me\/dataTypes\/((?:nutrition|hydration)-log)\/dataPoints(?:\/([\w-]+))?(:batchDelete)?$/.exec(url.pathname);
+  if (log) {
+    const [, kind, id, del] = log;
+    const name = (x: string) => `users/42/dataTypes/${kind}/dataPoints/${x}`;
+    if (del) { for (const n of body.names) assert.ok(store.delete(n), n); return Response.json({ done: true, response: {} }); }
+    if (id && !store.has(name(id))) return Response.json({ error: { message: "not found" } }, { status: 404 });
+    if (req.method === "GET") return Response.json(store.get(name(id)));
+    if (req.method === "PATCH") assert.equal(kind, "hydration-log");
+    const n = name(id ?? `e${calls.length}`);
+    store.set(n, { name: n, dataSource: { application: { googleWebClientId: "gid" } }, ...body });
+    return Response.json({ done: true, response: store.get(n) });
+  }
   if (url.pathname.endsWith("/exercise/dataPoints/123:exportExerciseTcx")) {
     assert.equal(url.searchParams.get("alt"), "media");
     const pt = (i: number) => `<Trackpoint><Time>t${i}</Time><Position><LatitudeDegrees>25.${i}</LatitudeDegrees><LongitudeDegrees>55.${i}</LongitudeDegrees></Position><AltitudeMeters>${i}</AltitudeMeters><HeartRateBpm xsi:type="x"><Value>14${i}</Value></HeartRateBpm></Trackpoint>`;
     return new Response(`<Track>${[1, 2, 3, 4, 5].map(pt).join("\n")}<Trackpoint><Time>x</Time></Trackpoint></Track>`);
   }
   const [, type, op] = /dataTypes\/([\w-]+)\/dataPoints:(\w+)/.exec(url.pathname)!;
+  if (op === "rollUp" && body.windowSize === "3600s") {
+    if (type === "distance") return Response.json({ error: { message: "down" } }, { status: 503 });
+    const at = (h: number, v: object) => ({ startTime: `2026-12-27T0${h}:00:00Z`, [type === "steps" ? "steps" : "totalCalories"]: v });
+    return Response.json({ rollupDataPoints: type === "steps" ? [at(5, { countSum: "900" }), at(4, { countSum: "100" })] : [at(4, { kcalSum: 80.5 }), at(5, { kcalSum: 120 })] });
+  }
   if (op === "rollUp") return Response.json({ rollupDataPoints: [{ startTime: "2026-12-26T20:00:00Z", heartRate: { beatsPerMinuteAvg: 61.234, beatsPerMinuteMin: 55, beatsPerMinuteMax: 70 } }] });
   if (op === "dailyRollUp") {
     const v: any = { steps: { countSum: "8123" }, distance: { millimetersSum: "6200000" }, "total-calories": { kcalSum: 2210.4 }, "active-zone-minutes": { sumInCardioHeartZone: "10", sumInFatBurnHeartZone: "5" } };
     const k: any = { "total-calories": "totalCalories", "active-zone-minutes": "activeZoneMinutes" };
     return Response.json({ rollupDataPoints: [{ civilStartTime: { date: D(27) }, [k[type] ?? type]: v[type] }] });
+  }
+  if (type === "steps") {
+    // A full day, newest first, mostly zeros, in pages.
+    const from = Number(url.searchParams.get("pageToken") ?? 0), size = Math.min(1000, Number(url.searchParams.get("pageSize")));
+    const all = Array.from({ length: 1440 }, (_, i) => ({ steps: { interval: { startTime: new Date(Date.parse("2026-12-27T19:59:00Z") - i * 60000).toISOString(), startUtcOffset: "14400s" }, count: i === 0 || i === 1439 ? "7" : "0" } }));
+    return Response.json({ dataPoints: all.slice(from, from + size), ...(from + size < 1440 && { nextPageToken: String(from + size) }) });
   }
   if (type === "daily-resting-heart-rate") return Response.json({ dataPoints: [{ dailyRestingHeartRate: { date: D(27), beatsPerMinute: "58" } }] });
   if (type === "daily-oxygen-saturation") return Response.json({ error: { message: "no scope" } }, { status: 403 });
@@ -125,7 +151,7 @@ test("a real MCP client can use every tool", async () => {
   const { tokens } = await login();
   const client = new Client({ name: "test", version: "1" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), { requestInit: { headers: { authorization: `Bearer ${tokens.access_token}` } } }));
-  assert.equal((await client.listTools()).tools.length, 8);
+  assert.equal((await client.listTools()).tools.length, 14);
   const run = async (name: string, args = {}) => {
     const r: any = await client.callTool({ name, arguments: args });
     return { error: r.isError, text: r.content[0].text, get data() { return JSON.parse(r.content[0].text); } };
@@ -158,6 +184,112 @@ test("a real MCP client can use every tool", async () => {
   assert.match((await run("get_daily_summary", { start_date: "2026-01-01", end_date: "2026-12-27" })).text, /at most 90 days/);
   assert.equal((await run("get_sleep", { start_date: "2026-02-31" })).error, true);
   assert.ok((await run("get_daily_summary")).data.days);
+});
+
+async function connect() {
+  const { tokens } = await login();
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), { requestInit: { headers: { authorization: `Bearer ${tokens.access_token}` } } }));
+  const run = async (name: string, args = {}) => {
+    const r: any = await client.callTool({ name, arguments: args });
+    return { error: !!r.isError, text: r.content[0].text as string, get data() { return JSON.parse(r.content[0].text); } };
+  };
+  return { client, run };
+}
+const biryani = { name: "Chicken biryani, 1.5 cups (est.)", calories_kcal: 650, protein_g: 30, carbs_g: 75, fat_g: 24 };
+const entries = (kind: string) => [...store.values()].filter((p) => p[kind]).map((p) => p[kind]);
+
+test("food is logged, corrected and deleted", async () => {
+  const { run } = await connect();
+  const r = (await run("log_food", { meal: "lunch", time: "2026-12-27 13:05", foods: [biryani, { name: "Raita", calories_kcal: 60 }] })).data;
+  assert.equal(r.total_kcal, 710);
+  assert.equal(r.time, "2026-12-27 13:05");
+  assert.deepEqual(entries("nutritionLog")[0], {
+    interval: { startTime: "2026-12-27T09:05:00.000Z", endTime: "2026-12-27T09:05:01.000Z", startUtcOffset: "14400s", endUtcOffset: "14400s" },
+    foodDisplayName: biryani.name, mealType: "LUNCH", energy: { kcal: 650 },
+    totalCarbohydrate: { grams: 75 }, totalFat: { grams: 24 }, nutrients: [{ nutrient: "PROTEIN", quantity: { grams: 30 } }],
+  });
+
+  const half = (await run("edit_food_log", { id: r.saved[0].id, calories_kcal: 325, protein_g: 15, carbs_g: 37, fat_g: 12 })).data;
+  assert.equal(store.size, 2);
+  assert.notEqual(half.updated.id, r.saved[0].id);
+  const now = entries("nutritionLog").find((x) => x.foodDisplayName === biryani.name);
+  assert.equal(now.energy.kcal, 325);
+  assert.equal(now.mealType, "LUNCH");
+  assert.equal(now.interval.startTime, "2026-12-27T09:05:00.000Z");
+  assert.equal((await run("edit_food_log", { id: half.updated.id })).error, true);
+
+  const gone = (await run("delete_log", { kind: "food", ids: [half.updated.id, r.saved[1].id] })).data;
+  assert.deepEqual(gone.deleted.map((d: any) => d.entry), [biryani.name, "Raita"]);
+  assert.equal(store.size, 0);
+});
+
+test("water is logged now, corrected and deleted", async () => {
+  const { run } = await connect();
+  const { saved } = (await run("log_water", { water_ml: 500 })).data;
+  const [w] = entries("hydrationLog");
+  assert.ok(Date.now() - Date.parse(w.interval.startTime) < 61_000);
+  await run("edit_water_log", { id: saved.id, water_ml: 750 });
+  assert.deepEqual(entries("hydrationLog"), [{ interval: w.interval, amountConsumed: { milliliters: 750 } }]);
+  assert.equal((await run("delete_log", { kind: "water", ids: [saved.id] })).data.deleted[0].entry, "750 ml water");
+});
+
+test("bad entries are refused and nothing is saved", async () => {
+  const { run } = await connect();
+  const log = (over: object, foods: object[] = [biryani]) => run("log_food", { meal: "lunch", foods, ...over });
+  for (const [label, r] of Object.entries({
+    future: await log({ time: "2099-01-01 10:00" }), ancient: await log({ time: "2001-01-01 10:00" }),
+    notADate: await log({ time: "2026-02-31 10:00" }), badMeal: await log({ meal: "brunch" }),
+    negative: await log({}, [{ ...biryani, calories_kcal: -5 }]), huge: await log({}, [{ ...biryani, calories_kcal: 90000 }]),
+    empty: await log({}, []), blank: await log({}, [{ ...biryani, name: " " }]),
+    macros: await log({}, [{ name: "Rice", calories_kcal: 100 }, { ...biryani, calories_kcal: 100 }]),
+    flood: await run("log_water", { water_ml: 50000 }), path: await run("delete_log", { kind: "food", ids: ["../x"] }),
+  })) assert.equal(r.error, true, label);
+  assert.equal(store.size, 0);
+});
+
+test("entries from other apps are never changed", async () => {
+  const { run } = await connect();
+  const mine = (await run("log_food", { meal: "snack", foods: [{ name: "Banana", calories_kcal: 105 }] })).data.saved[0].id;
+  const n = "users/42/dataTypes/nutrition-log/dataPoints/other";
+  store.set(n, { name: n, dataSource: { application: { packageName: "com.google.fitbit" } }, nutritionLog: { foodDisplayName: "Theirs", energy: { kcal: 1 }, interval: {} } });
+  assert.match((await run("delete_log", { kind: "food", ids: [mine, "other"] })).text, /not created here/);
+  assert.match((await run("edit_food_log", { id: "other", calories_kcal: 5 })).text, /not created here/);
+  assert.equal(store.size, 2);
+});
+
+test("half-finished writes are reported, and never retried", async () => {
+  const { run } = await connect();
+  const down = () => Response.json({ error: { message: "deadline" } }, { status: 504 });
+  let posts = 0;
+  failOn = (m, _p, b) => { if (m === "POST" && b.nutritionLog && ++posts === 2) return down(); };
+  const r = (await run("log_food", { meal: "dinner", foods: [biryani, { name: "Roti", calories_kcal: 120 }, { name: "Dal", calories_kcal: 180 }] })).data;
+  assert.equal(r.saved.length, 1);
+  assert.deepEqual(r.not_saved, ["Roti", "Dal"]);
+  assert.match(r.problem, /may or may not/);
+  assert.equal(posts, 2);
+  failOn = (_m, p) => { if (p.endsWith(":batchDelete")) return down(); };
+  assert.match((await run("edit_food_log", { id: r.saved[0].id, meal: "lunch" })).data.problem, /both now count/);
+  failOn = (m, _p, b) => { if (m === "POST" && b.hydrationLog) return Response.json({ error: { message: "insufficient scopes" } }, { status: 403 }); };
+  assert.match((await run("log_water", { water_ml: 250 })).text, /Reconnect and allow/);
+});
+
+test("READ_ONLY removes writing", async () => {
+  process.env.READ_ONLY = "true";
+  const { client, run } = await connect();
+  assert.equal((await client.listTools()).tools.length, 9);
+  assert.equal((await run("log_water", { water_ml: 250 })).error, true);
+  assert.equal(calls.length, 0);
+});
+
+test("a full day of steps fits, and hours are local", async () => {
+  const { run } = await connect();
+  const raw = await run("get_raw_data", { data_type: "steps", start_date: "2026-12-27", end_date: "2026-12-27" });
+  assert.deepEqual(raw.data.points, [{ time: "2026-12-27 23:59:00", count: "7" }, { time: "2026-12-27 00:00:00", count: "7" }]);
+  assert.equal(raw.data.truncated, false);
+  const h = (await run("get_hourly_activity", { date: "2026-12-27" })).data;
+  assert.deepEqual(h.hours, [{ hour: "08:00", steps: 100, calories_kcal: 80.5 }, { hour: "09:00", steps: 900, calories_kcal: 120 }]);
+  assert.match(h.unavailable.distance, /503/);
 });
 
 test("local midnight handles daylight saving", () => {
