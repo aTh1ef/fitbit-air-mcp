@@ -46,7 +46,8 @@ const civil = (date: string) => {
   const [year, month, day] = date.split("-").map(Number);
   return { date: { year, month, day } };
 };
-const num = (v: unknown) => (v === undefined || v === null ? undefined : Math.round(Number(v) * 100) / 100);
+const num = (v: unknown) =>
+  v === undefined || v === null || !Number.isFinite(Number(v)) ? undefined : Math.round(Number(v) * 100) / 100;
 const grams = (q?: Json) => num(q?.grams);
 const camel = (s: string) => s.replace(/-(\w)/g, (_, c: string) => c.toUpperCase());
 
@@ -130,7 +131,7 @@ export async function dailySummary(token: string, start: string, end: string) {
     breathing_rate: daily("daily-respiratory-rate", (v) => ({ breaths_per_min: num(v.breathsPerMinute) })),
     skin_temperature: daily("daily-sleep-temperature-derivations", (v) => ({
       skin_temp_vs_baseline_c:
-        v.baselineTemperatureCelsius === undefined ? undefined : num(v.nightlyTemperatureCelsius - v.baselineTemperatureCelsius),
+        num(v.nightlyTemperatureCelsius - v.baselineTemperatureCelsius),
     })),
     sleep: sleep(token, start, end).then((s) => {
       for (const x of s) {
@@ -145,18 +146,31 @@ export async function dailySummary(token: string, start: string, end: string) {
     if (r.status === "rejected") unavailable[names[i]] = String(r.reason?.message ?? r.reason);
   });
   if (Object.keys(unavailable).length === names.length) throw new Error(Object.values(unavailable)[0]);
-  return { days: Object.values(days), ...(Object.keys(unavailable).length && { unavailable }) };
+  const all = Object.values(days);
+  const recorded = all.filter((d) => Object.keys(d).length > 1);
+  if (days[today()] && Object.keys(days[today()]).length > 1) days[today()].so_far = true;
+  return { days: recorded, days_without_data: all.length - recorded.length, ...(Object.keys(unavailable).length && { unavailable }) };
 }
 
 const clock = (c?: Json) =>
   c?.date && `${isoDate(c.date)} ${String(c.time?.hours ?? 0).padStart(2, "0")}:${String(c.time?.minutes ?? 0).padStart(2, "0")}`;
 
+/** Local time of a session's start or end. Google often leaves out the civil time, so use the UTC offset. */
+function local(interval: Json, edge: "start" | "end"): string {
+  const given = clock(interval[edge === "start" ? "civilStartTime" : "civilEndTime"]);
+  if (given) return given;
+  const t = Date.parse(interval[`${edge}Time`]);
+  const offset = parseInt(interval[`${edge}UtcOffset`], 10);
+  if (!Number.isNaN(offset)) return new Date(t + offset * 1000).toISOString().slice(0, 16).replace("T", " ");
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: TZ(), dateStyle: "short", timeStyle: "short" }).format(t);
+}
+
 export async function sleep(token: string, start: string, end: string) {
   const { points: list } = await points(token, "sleep", start, end);
   return list.map((s) => ({
-    date: s.interval.civilEndTime?.date ? isoDate(s.interval.civilEndTime.date) : s.interval.endTime.slice(0, 10),
-    fell_asleep: clock(s.interval.civilStartTime) ?? s.interval.startTime,
-    woke_up: clock(s.interval.civilEndTime) ?? s.interval.endTime,
+    date: local(s.interval, "end").slice(0, 10),
+    fell_asleep: local(s.interval, "start"),
+    woke_up: local(s.interval, "end"),
     nap: s.metadata?.nap ?? false,
     minutes_asleep: num(s.summary?.minutesAsleep),
     minutes_awake: num(s.summary?.minutesAwake),
@@ -174,7 +188,7 @@ export async function workouts(token: string, start: string, end: string) {
       has_gps: e.exerciseMetadata?.hasGps ?? false,
       name: e.displayName ?? e.exerciseType,
       type: e.exerciseType,
-      start: clock(e.interval.civilStartTime) ?? e.interval.startTime,
+      start: local(e.interval, "start"),
       duration_min: num(seconds / 60),
       distance_km: m.distanceMillimeters === undefined ? undefined : num(m.distanceMillimeters / 1e6),
       calories_kcal: num(m.caloriesKcal),
@@ -211,7 +225,7 @@ export async function nutrition(token: string, start: string, end: string) {
     const day = (days[date] ??= { date });
     day[key] = num((day[key] ?? 0) + value);
   };
-  const when = (x: Json): string => clock(x.interval.civilStartTime) ?? x.interval.startTime;
+  const when = (x: Json): string => local(x.interval, "start");
   const foods = food.points.map((f) => {
     const nutrients: Record<string, number | undefined> = Object.fromEntries(
       (f.nutrients ?? []).map((n: Json) => [`${String(n.nutrient).toLowerCase()}_g`, grams(n.quantity)]),
@@ -242,7 +256,7 @@ export async function nutrition(token: string, start: string, end: string) {
 export async function mindfulness(token: string, start: string, end: string) {
   const { points: list } = await points(token, "mindfulness-session", start, end);
   return list.map((s) => ({
-    start: clock(s.interval.civilStartTime) ?? s.interval.startTime,
+    start: local(s.interval, "start"),
     duration_min: num((Date.parse(s.interval.endTime) - Date.parse(s.interval.startTime)) / 60_000),
     paused: s.pauseIntervals?.length ? true : undefined,
     hr_start_bpm: num(s.heartRateSummary?.startBeatsPerMinute),

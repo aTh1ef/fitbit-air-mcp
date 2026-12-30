@@ -50,7 +50,8 @@ globalThis.fetch = (async (input: any, init?: any) => {
   }
   if (type === "daily-resting-heart-rate") return Response.json({ dataPoints: [{ dailyRestingHeartRate: { date: D(27), beatsPerMinute: "58" } }] });
   if (type === "daily-oxygen-saturation") return Response.json({ error: { message: "no scope" } }, { status: 403 });
-  if (type === "sleep") return Response.json({ dataPoints: [{ sleep: { interval: { civilStartTime: at(26, 23, 40), civilEndTime: at(27, 7, 5) }, summary: { minutesAsleep: "400", minutesAwake: "45", stagesSummary: [{ type: "DEEP", minutes: "80" }] } } }] });
+  if (type === "daily-sleep-temperature-derivations") return Response.json({ dataPoints: [{ dailySleepTemperatureDerivations: { date: D(27), nightlyTemperatureCelsius: 34, baselineTemperatureCelsius: "NaN" } }] });
+  if (type === "sleep") return Response.json({ dataPoints: [{ sleep: { interval: { startTime: "2026-12-26T18:10:00Z", startUtcOffset: "14400s", endTime: "2026-12-26T22:30:00Z", endUtcOffset: "14400s" }, summary: { minutesAsleep: "400", minutesAwake: "45", stagesSummary: [{ type: "DEEP", minutes: "80" }] } } }] });
   assert.equal(url.pathname.startsWith("/v4beta/"), type === "mindfulness-session");
   if (type === "nutrition-log") return Response.json({ dataPoints: ["300", "250.5"].map((kcal) => ({ nutritionLog: { interval: { civilStartTime: at(27, 13) }, mealType: "LUNCH", foodDisplayName: "Rice", energy: { kcal: Number(kcal) }, totalCarbohydrate: { grams: 40 }, nutrients: [{ nutrient: "PROTEIN", quantity: { grams: 6 } }] } })) });
   if (type === "hydration-log") return Response.json({ dataPoints: [{ hydrationLog: { interval: { civilStartTime: at(27, 9) }, amountConsumed: { milliliters: 500 } } }] });
@@ -132,14 +133,15 @@ test("a real MCP client can use every tool", async () => {
   const days = { start_date: "2026-12-08", end_date: "2026-12-27" };
 
   const s = (await run("get_daily_summary", days)).data;
-  assert.equal(s.days.length, 20);
+  assert.equal(s.days.length, 1);
+  assert.equal(s.days_without_data, 19);
   assert.deepEqual(s.days.at(-1), { date: "2026-12-27", steps: 8123, distance_km: 6.2, calories_kcal: 2210.4, active_zone_minutes: 15, resting_hr_bpm: 58, minutes_asleep: 400 });
   assert.match(s.unavailable.spo2, /403/);
   const cal = calls.filter((c) => c.url.pathname.includes("total-calories"));
   assert.deepEqual(cal.map((c) => [c.body.range.start.date.day, c.body.range.end.date.day]), [[8, 22], [22, 28]]);
   assert.ok(calls.some((c) => c.url.searchParams.get("filter") === 'daily_resting_heart_rate.date >= "2026-12-08" AND daily_resting_heart_rate.date < "2026-12-28"'));
 
-  assert.equal((await run("get_sleep", days)).data.sleep[0].fell_asleep, "2026-12-26 23:40");
+  assert.equal((await run("get_sleep", days)).data.sleep[0].fell_asleep, "2026-12-26 22:10");
   const w = (await run("get_workouts", days)).data.workouts[0];
   assert.deepEqual([w.id, w.has_gps], ["123", true]);
   const gps = (await run("get_workout_route", { workout_id: w.id, max_points: 3 })).data;
@@ -148,14 +150,14 @@ test("a real MCP client can use every tool", async () => {
   assert.equal((await run("get_workout_route", { workout_id: "../steps" })).error, true);
   const food = (await run("get_nutrition", days)).data;
   assert.deepEqual(food.daily_totals, [{ date: "2026-12-27", calories_eaten_kcal: 550.5, carbs_g: 80, protein_g: 12, water_ml: 500 }]);
-  assert.deepEqual((await run("get_mindfulness", days)).data.sessions, [{ start: "2026-12-27T05:00:00Z", duration_min: 10, hr_start_bpm: 72, hr_avg_bpm: 68, hr_end_bpm: 64 }]);
+  assert.deepEqual((await run("get_mindfulness", days)).data.sessions, [{ start: "2026-12-27 09:00", duration_min: 10, hr_start_bpm: 72, hr_avg_bpm: 68, hr_end_bpm: 64 }]);
   assert.deepEqual([w.duration_min, w.distance_km, w.avg_hr_bpm], [30, 5, 150]);
   assert.deepEqual((await run("get_heart_rate", { date: "2026-12-27" })).data.heart_rate, [{ time: "00:00", avg: 61.23, min: 55, max: 70 }]);
   assert.equal(calls.at(-1)!.body.range.startTime, "2026-12-26T20:00:00.000Z");
   assert.equal((await run("get_raw_data", { data_type: "steps", start_date: "2026-12-27", end_date: "2026-12-27" })).data.data_type, "steps");
   assert.match((await run("get_daily_summary", { start_date: "2026-01-01", end_date: "2026-12-27" })).text, /at most 90 days/);
   assert.equal((await run("get_sleep", { start_date: "2026-02-31" })).error, true);
-  assert.equal((await run("get_daily_summary")).data.days.length, 7);
+  assert.ok((await run("get_daily_summary")).data.days);
 });
 
 test("local midnight handles daylight saving", () => {

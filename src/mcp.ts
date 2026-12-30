@@ -40,7 +40,7 @@ function build(token: string): McpServer {
 
   server.registerTool("get_daily_summary", {
     title: "Daily summary",
-    description: "One row per day: steps, distance, calories, active zone minutes, sleep, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Up to 90 days.",
+    description: "One row per day: steps, distance, calories, active zone minutes, sleep, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out. so_far marks today, whose totals are still growing, so leave it out of averages. Up to 90 days.",
     inputSchema: range, annotations: readOnly,
   }, (a) => reply(async () => { const { start, end } = resolve(a, 90); return health.dailySummary(token, start, end); }));
 
