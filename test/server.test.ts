@@ -15,9 +15,9 @@ const BASE = "https://fit.example.com";
 const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
 let email: string, refreshFails: boolean, calls: { url: URL; body: any }[];
 let store: Map<string, any>, failOn: (method: string, path: string, body: any) => Response | void;
-beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; sleepTimes = true; delete process.env.READ_ONLY; });
+beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; sleepTimes = true; wornHours = 22; nap = false; brokenFood = false; delete process.env.READ_ONLY; });
 
-let sleepTimes = true;
+let sleepTimes = true, wornHours = 22, nap = false, brokenFood = false;
 const stage = (type: string, from: string, to: string) => ({ type, startTime: `2026-12-26T${from}:00Z`, startUtcOffset: "14400s", endTime: `2026-12-26T${to}:00Z`, endUtcOffset: "14400s" });
 const D = (day: number) => ({ year: 2026, month: 12, day });
 const at = (day: number, hours: number, minutes = 0) => ({ date: D(day), time: { hours, minutes } });
@@ -53,12 +53,20 @@ globalThis.fetch = (async (input: any, init?: any) => {
     store.set(n, { name: n, dataSource: { application: { googleWebClientId: "gid" } }, ...body });
     return Response.json({ done: true, response: store.get(n) });
   }
+  if (url.pathname.endsWith("/exercise/dataPoints/456:exportExerciseTcx"))
+    return new Response("<Trackpoint><Time>2026-12-27T14:00:00Z</Time><Position><LatitudeDegrees>25.2</LatitudeDegrees><LongitudeDegrees>55.3</LongitudeDegrees></Position></Trackpoint>");
   if (url.pathname.endsWith("/exercise/dataPoints/123:exportExerciseTcx")) {
     assert.equal(url.searchParams.get("alt"), "media");
     const pt = (i: number) => `<Trackpoint><Time>t${i}</Time><Position><LatitudeDegrees>25.${i}</LatitudeDegrees><LongitudeDegrees>55.${i}</LongitudeDegrees></Position><AltitudeMeters>${i}</AltitudeMeters><HeartRateBpm xsi:type="x"><Value>14${i}</Value></HeartRateBpm></Trackpoint>`;
     return new Response(`<Track>${[1, 2, 3, 4, 5].map(pt).join("\n")}<Trackpoint><Time>x</Time></Trackpoint></Track>`);
   }
   const [, type, op] = /dataTypes\/([\w-]+)\/dataPoints:(\w+)/.exec(url.pathname)!;
+  if (op === "rollUp" && type === "heart-rate" && body.windowSize === "3600s") {
+    // The band was worn for the first wornHours hours of 27 Dec, local time.
+    const hour = (h: number) => ({ startTime: new Date(Date.parse("2026-12-26T20:00:00Z") + h * 3600e3).toISOString(), heartRate: { beatsPerMinuteAvg: 70 } });
+    const inRange = (x: any) => x.startTime >= body.range.startTime && x.startTime < body.range.endTime;
+    return Response.json({ rollupDataPoints: [...Array.from({ length: wornHours }, (_, h) => hour(h)), { startTime: "2026-12-27T20:00:00.000Z" }].filter(inRange) });
+  }
   if (op === "rollUp" && body.windowSize === "3600s") {
     if (type === "distance") return Response.json({ error: { message: "down" } }, { status: 503 });
     const at = (h: number, v: object) => ({ startTime: `2026-12-27T0${h}:00:00Z`, [type === "steps" ? "steps" : "totalCalories"]: v });
@@ -79,13 +87,17 @@ globalThis.fetch = (async (input: any, init?: any) => {
   if (type === "daily-resting-heart-rate") return Response.json({ dataPoints: [{ dailyRestingHeartRate: { date: D(27), beatsPerMinute: "58" } }] });
   if (type === "daily-oxygen-saturation") return Response.json({ error: { message: "no scope" } }, { status: 403 });
   if (type === "daily-sleep-temperature-derivations") return Response.json({ dataPoints: [{ dailySleepTemperatureDerivations: { date: D(27), nightlyTemperatureCelsius: 34, baselineTemperatureCelsius: "NaN" } }] });
-  if (type === "sleep") return Response.json({ dataPoints: [{ sleep: { interval: { startTime: "2026-12-26T18:10:00Z", startUtcOffset: "14400s", endTime: "2026-12-26T22:30:00Z", endUtcOffset: "14400s" }, summary: { minutesAsleep: "400", minutesAwake: "45", minutesToFallAsleep: "12", stagesSummary: [{ type: "DEEP", minutes: "80" }] },
+  if (type === "sleep") return Response.json({ dataPoints: [...(nap ? [{ sleep: { metadata: { nap: true }, interval: { startTime: "2026-12-27T10:00:00Z", startUtcOffset: "14400s", endTime: "2026-12-27T10:40:00Z", endUtcOffset: "14400s" }, summary: { minutesAsleep: "35" } } }] : []), { sleep: { interval: { startTime: "2026-12-26T18:10:00Z", startUtcOffset: "14400s", endTime: "2026-12-26T22:30:00Z", endUtcOffset: "14400s" }, summary: { minutesAsleep: "400", minutesAwake: "45", minutesToFallAsleep: "12", stagesSummary: [{ type: "DEEP", minutes: "80" }] },
     ...(sleepTimes && {
       stages: [stage("DEEP", "18:10", "20:00"), stage("AWAKE", "20:00", "20:04"), stage("REM", "20:04", "22:30")],
       shortAwakenings: [stage("AWAKE", "19:00", "19:01")], outOfBedSegments: [stage("X", "20:01", "20:03"), {}],
     }) } }] });
   assert.equal(url.pathname.startsWith("/v4beta/"), type === "mindfulness-session");
-  if (type === "nutrition-log") return Response.json({ dataPoints: ["300", "250.5"].map((kcal) => ({ nutritionLog: { interval: { civilStartTime: at(27, 13) }, mealType: "LUNCH", foodDisplayName: "Rice", energy: { kcal: Number(kcal) }, totalCarbohydrate: { grams: 40 }, nutrients: [{ nutrient: "PROTEIN", quantity: { grams: 6 } }] } })) });
+  if (type === "nutrition-log") return Response.json({ dataPoints: [
+    ...["300", "250.5"].map((kcal, i) => ({ nutritionLog: { interval: { civilStartTime: at(27, 13) }, mealType: "LUNCH", foodDisplayName: "Rice", energy: { kcal: Number(kcal) }, totalCarbohydrate: { grams: 40 },
+      ...(i && { totalFat: { grams: 5 } }), nutrients: [{ nutrient: "PROTEIN", quantity: { grams: 6 } }, ...(i ? [{ nutrient: "DIETARY_FIBER", quantity: { grams: 2 } }] : [])] } })),
+    ...(brokenFood ? [{ nutritionLog: { interval: { startTime: "not a time" }, foodDisplayName: "Odd", energy: { kcal: 10 } } }] : []),
+  ] });
   if (type === "hydration-log") return Response.json({ dataPoints: [{ hydrationLog: { interval: { civilStartTime: at(27, 9) }, amountConsumed: { milliliters: 500 } } }] });
   if (type === "mindfulness-session") return Response.json({ dataPoints: [{ mindfulnessSession: { interval: { startTime: "2026-12-27T05:00:00Z", endTime: "2026-12-27T05:10:00Z" }, heartRateSummary: { startBeatsPerMinute: "72", averageBeatsPerMinute: "68", endBeatsPerMinute: "64" } } }] });
   if (type === "exercise") return Response.json({ dataPoints: [{ dataPointName: "users/me/dataTypes/exercise/dataPoints/123", exercise: { exerciseMetadata: { hasGps: true }, displayName: "Running", exerciseType: "RUNNING", activeDuration: "1800s", interval: { civilStartTime: at(27, 18) }, metricsSummary: { distanceMillimeters: 5000000, averageHeartRateBeatsPerMinute: "150" } } }] });
@@ -167,7 +179,7 @@ test("a real MCP client can use every tool", async () => {
   const s = (await run("get_daily_summary", days)).data;
   assert.equal(s.days.length, 1);
   assert.equal(s.days_without_data, 19);
-  assert.deepEqual(s.days.at(-1), { date: "2026-12-27", steps: 8123, distance_km: 6.2, calories_kcal: 2210.4, active_zone_minutes: 15, resting_hr_bpm: 58, minutes_asleep: 400 });
+  assert.deepEqual(s.days.at(-1), { date: "2026-12-27", steps: 8123, distance_km: 6.2, calories_kcal: 2210.4, active_zone_minutes: 15, resting_hr_bpm: 58, minutes_asleep: 400, wear_hours: 22 });
   assert.match(s.unavailable.spo2, /403/);
   const cal = calls.filter((c) => c.url.pathname.includes("total-calories"));
   assert.deepEqual(cal.map((c) => [c.body.range.start.date.day, c.body.range.end.date.day]), [[27, 11], [11, 25], [25, 28]]);
@@ -181,7 +193,8 @@ test("a real MCP client can use every tool", async () => {
   assert.deepEqual(gps.route.map((p: any) => [p.lat, p.hr_bpm]), [[25.1, 141], [25.3, 143], [25.5, 145]]);
   assert.equal((await run("get_workout_route", { workout_id: "../steps" })).error, true);
   const food = (await run("get_nutrition", days)).data;
-  assert.deepEqual(food.daily_totals, [{ date: "2026-12-27", calories_eaten_kcal: 550.5, carbs_g: 80, protein_g: 12, water_ml: 500 }]);
+  assert.deepEqual(food.daily_totals, [{ date: "2026-12-27", calories_eaten_kcal: 550.5, carbs_g: 80, protein_g: 12, fat_g: 5, fiber_g: 2, food_entries: 2, partial_totals: ["fat_g", "fiber_g"], water_ml: 500 }]);
+  assert.equal(food.foods[1].fiber_g, 2);
   assert.deepEqual((await run("get_mindfulness", days)).data.sessions, [{ start: "2026-12-27 09:00", duration_min: 10, hr_start_bpm: 72, hr_avg_bpm: 68, hr_end_bpm: 64 }]);
   assert.deepEqual([w.duration_min, w.distance_km, w.avg_hr_bpm], [30, 5, 150]);
   assert.deepEqual((await run("get_heart_rate", { date: "2026-12-27" })).data.heart_rate, [{ time: "00:00", avg: 61.23, min: 55, max: 70 }]);
@@ -205,13 +218,16 @@ async function connect() {
 const biryani = { name: "Chicken biryani, 1.5 cups (est.)", calories_kcal: 650, protein_g: 30, carbs_g: 75, fat_g: 24 };
 const entries = (kind: string) => [...store.values()].filter((p) => p[kind]).map((p) => p[kind]);
 
+// Yesterday in Dubai (UTC+4, no daylight saving), so log times stay within the last year whenever the tests run.
+const yesterday = new Date(Date.now() + 4 * 3600e3 - 864e5).toISOString().slice(0, 10);
+
 test("food is logged, corrected and deleted", async () => {
   const { run } = await connect();
-  const r = (await run("log_food", { meal: "lunch", time: "2026-12-27 13:05", foods: [biryani, { name: "Raita", calories_kcal: 60 }] })).data;
+  const r = (await run("log_food", { meal: "lunch", time: `${yesterday} 13:05`, foods: [biryani, { name: "Raita", calories_kcal: 60 }] })).data;
   assert.equal(r.total_kcal, 710);
-  assert.equal(r.time, "2026-12-27 13:05");
+  assert.equal(r.time, `${yesterday} 13:05`);
   assert.deepEqual(entries("nutritionLog")[0], {
-    interval: { startTime: "2026-12-27T09:05:00.000Z", endTime: "2026-12-27T09:05:01.000Z", startUtcOffset: "14400s", endUtcOffset: "14400s" },
+    interval: { startTime: `${yesterday}T09:05:00.000Z`, endTime: `${yesterday}T09:05:01.000Z`, startUtcOffset: "14400s", endUtcOffset: "14400s" },
     foodDisplayName: biryani.name, mealType: "LUNCH", energy: { kcal: 650 },
     totalCarbohydrate: { grams: 75 }, totalFat: { grams: 24 }, nutrients: [{ nutrient: "PROTEIN", quantity: { grams: 30 } }],
   });
@@ -222,12 +238,13 @@ test("food is logged, corrected and deleted", async () => {
   const now = entries("nutritionLog").find((x) => x.foodDisplayName === biryani.name);
   assert.equal(now.energy.kcal, 325);
   assert.equal(now.mealType, "LUNCH");
-  assert.equal(now.interval.startTime, "2026-12-27T09:05:00.000Z");
+  assert.equal(now.interval.startTime, `${yesterday}T09:05:00.000Z`);
   assert.equal((await run("edit_food_log", { id: half.updated.id })).error, true);
 
   const gone = (await run("delete_log", { kind: "food", ids: [half.updated.id, r.saved[1].id] })).data;
   assert.deepEqual(gone.deleted.map((d: any) => d.entry), [biryani.name, "Raita"]);
   assert.equal(store.size, 0);
+  assert.match((await run("delete_log", { kind: "food", ids: [half.updated.id] })).text, /not found\. It may already be deleted/);
 });
 
 test("water is logged now, corrected and deleted", async () => {
@@ -271,13 +288,35 @@ test("half-finished writes are reported, and never retried", async () => {
   failOn = (m, _p, b) => { if (m === "POST" && b.nutritionLog && ++posts === 2) return down(); };
   const r = (await run("log_food", { meal: "dinner", foods: [biryani, { name: "Roti", calories_kcal: 120 }, { name: "Dal", calories_kcal: 180 }] })).data;
   assert.equal(r.saved.length, 1);
-  assert.deepEqual(r.not_saved, ["Roti", "Dal"]);
+  // Roti may have been saved before the time-out, so it is not called "not saved".
+  assert.deepEqual(r.maybe_saved, ["Roti"]);
+  assert.deepEqual(r.not_saved, ["Dal"]);
   assert.match(r.problem, /may or may not/);
   assert.equal(posts, 2);
+  posts = 0;
+  failOn = (m, _p, b) => { if (m === "POST" && b.nutritionLog && ++posts === 1) return Response.json({ error: { message: "bad" } }, { status: 400 }); };
+  assert.equal((await run("log_food", { meal: "dinner", foods: [biryani] })).error, true);
   failOn = (_m, p) => { if (p.endsWith(":batchDelete")) return down(); };
   assert.match((await run("edit_food_log", { id: r.saved[0].id, meal: "lunch" })).data.problem, /both now count/);
   failOn = (m, _p, b) => { if (m === "POST" && b.hydrationLog) return Response.json({ error: { message: "insufficient scopes" } }, { status: 403 }); };
   assert.match((await run("log_water", { water_ml: 250 })).text, /Reconnect and allow/);
+  failOn = (m, _p, b) => { if (m === "POST" && b.hydrationLog) return Response.json({ done: false, name: "operations/1" }); };
+  const later = (await run("log_water", { water_ml: 250 })).data;
+  assert.equal(later.saved.id, undefined);
+  assert.match(later.note, /has not given its id yet/);
+});
+
+test("busy reads are asked again, writes never are", async () => {
+  const { run } = await connect();
+  let tries = 0;
+  failOn = (m, p) => { if (p.includes("resting-heart-rate") && ++tries < 3) return Response.json({ error: { message: "slow down" } }, { status: 429 }); };
+  const s = (await run("get_daily_summary", { start_date: "2026-12-27", end_date: "2026-12-27" })).data;
+  assert.equal(tries, 3);
+  assert.equal(s.days[0].resting_hr_bpm, 58);
+  let posts = 0;
+  failOn = (m, _p, b) => { if (m === "POST" && b.hydrationLog && ++posts) return Response.json({ error: { message: "busy" } }, { status: 503 }); };
+  assert.match((await run("log_water", { water_ml: 250 })).text, /may or may not/);
+  assert.equal(posts, 1);
 });
 
 test("READ_ONLY removes writing", async () => {
@@ -291,7 +330,7 @@ test("READ_ONLY removes writing", async () => {
 test("a full day of steps fits, and hours are local", async () => {
   const { run } = await connect();
   const raw = await run("get_raw_data", { data_type: "steps", start_date: "2026-12-27", end_date: "2026-12-27" });
-  assert.deepEqual(raw.data.points, [{ time: "2026-12-27 23:59:00", count: "7" }, { time: "2026-12-27 00:00:00", count: "7" }]);
+  assert.deepEqual(raw.data.points, [{ time: "2026-12-27 23:59:00", count: 7 }, { time: "2026-12-27 00:00:00", count: 7 }]);
   assert.equal(raw.data.truncated, false);
   const h = (await run("get_hourly_activity", { date: "2026-12-27" })).data;
   assert.deepEqual(h.hours, [{ hour: "08:00", steps: 100, calories_kcal: 80.5 }, { hour: "09:00", steps: 900, calories_kcal: 120 }]);
@@ -335,4 +374,40 @@ test("local midnight handles daylight saving", () => {
   assert.equal(localMidnight("2026-03-30"), "2026-03-29T23:00:00.000Z");
   assert.equal(localMidnight("2026-03-29"), "2026-03-29T00:00:00.000Z");
   process.env.TIMEZONE = "Asia/Dubai";
+});
+
+test("a short day is flagged and kept out of the activity baseline", async () => {
+  const { run } = await connect();
+  wornHours = 10;
+  const s = (await run("get_daily_summary", { start_date: "2027-01-10", end_date: "2027-01-10" })).data;
+  assert.equal(s.baseline.metrics.steps, undefined);
+  assert.deepEqual(s.baseline.metrics.resting_hr_bpm, { avg_30d: 58, days_30d: 1 });
+  const day = (await run("get_daily_summary", { start_date: "2026-12-27", end_date: "2026-12-27" })).data.days[0];
+  assert.deepEqual([day.wear_hours, day.partial_wear], [10, true]);
+});
+
+test("today is not compared with the baseline", async () => {
+  const { run } = await connect();
+  const today = new Date(Date.now() + 4 * 3600e3).toISOString().slice(0, 10);
+  assert.equal((await run("get_daily_summary")).data.baseline.before, yesterday);
+  assert.equal((await run("get_daily_summary", { end_date: yesterday })).data.baseline.before, yesterday);
+  assert.notEqual(today, yesterday);
+});
+
+test("naps are kept apart from the night", async () => {
+  const { run } = await connect();
+  nap = true;
+  const day = (await run("get_daily_summary", { start_date: "2026-12-27", end_date: "2026-12-27" })).data.days[0];
+  assert.deepEqual([day.minutes_asleep, day.nap_minutes], [400, 35]);
+});
+
+test("odd data does not break a reply", async () => {
+  const { run } = await connect();
+  brokenFood = true;
+  const food = (await run("get_nutrition", { start_date: "2026-12-27", end_date: "2026-12-27" }));
+  assert.equal(food.error, false);
+  assert.equal(food.data.foods.length, 3);
+  assert.equal(food.data.daily_totals[0].calories_eaten_kcal, 550.5);
+  const one = (await run("get_workout_route", { workout_id: "456" })).data;
+  assert.deepEqual(one.route, [{ time: "2026-12-27 18:00:00", lat: 25.2, lon: 55.3 }]);
 });

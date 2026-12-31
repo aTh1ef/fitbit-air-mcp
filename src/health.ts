@@ -57,27 +57,86 @@ const civil = (date: string) => {
 const num = (v: unknown) =>
   v === undefined || v === null || !Number.isFinite(Number(v)) ? undefined : Math.round(Number(v) * 100) / 100;
 const grams = (q?: Json) => num(q?.grams);
+/** Millimetres to km. Missing stays missing, not 0. */
+const km = (mm: unknown) => (mm === undefined || mm === null ? undefined : num(Number(mm) / 1e6));
 const camel = (s: string) => s.replace(/-(\w)/g, (_, c: string) => c.toUpperCase());
 
-async function send(token: string, path: string, body?: Json, method = body ? "POST" : "GET"): Promise<Response> {
-  // Mindfulness sessions are only in Google's beta version of the API.
-  const version = path.startsWith("mindfulness-session/") ? "v4beta" : "v4";
-  const res = await fetch(`${HOST}/${version}/users/me/dataTypes/${path}`, {
-    method,
-    headers: { authorization: `Bearer ${token}`, ...(body && { "content-type": "application/json" }) },
-    body: body && JSON.stringify(body),
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as Json;
-    const hint = res.status === 403 ? " (Reconnect and allow every permission on Google's screen.)" : "";
-    throw new Error(`Google Health API ${res.status}: ${data.error?.message ?? res.statusText}${hint}`);
-  }
-  return res;
+/** An error answer from Google, with its HTTP status. */
+export class GoogleError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
 }
 
-const call = async (token: string, path: string, body?: Json, method?: string) =>
-  (await (await send(token, path, body, method)).json()) as Json;
+// Google allows 5 requests a second per user. Keep to that, with at most 4 at once.
+const PER_SECOND = 5;
+const AT_ONCE = 4;
+let tokens = PER_SECOND;
+let filled = Date.now();
+let running = 0;
+const waiting: (() => void)[] = [];
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function turn<T>(work: () => Promise<T>): Promise<T> {
+  if (running < AT_ONCE) running++;
+  else await new Promise<void>((r) => waiting.push(r)); // The slot is handed over, so running stays the same.
+  try {
+    for (;;) {
+      const now = Date.now();
+      tokens = Math.min(PER_SECOND, tokens + ((now - filled) / 1000) * PER_SECOND);
+      filled = now;
+      if (tokens >= 1) break;
+      await pause(((1 - tokens) / PER_SECOND) * 1000);
+    }
+    tokens--;
+    return await work();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else running--;
+  }
+}
+
+/** Busy or briefly down: worth asking again, but only for reads. */
+const TRANSIENT = new Set([429, 500, 502, 503, 504]);
+
+async function send(token: string, path: string, body?: Json, method = body ? "POST" : "GET", retry = false): Promise<Response> {
+  // Mindfulness sessions are only in Google's beta version of the API.
+  const version = path.startsWith("mindfulness-session/") ? "v4beta" : "v4";
+  for (let attempt = 0; ; attempt++) {
+    const last = !retry || attempt === 2;
+    let res: Response;
+    try {
+      res = await turn(() => fetch(`${HOST}/${version}/users/me/dataTypes/${path}`, {
+        method,
+        headers: { authorization: `Bearer ${token}`, ...(body && { "content-type": "application/json" }) },
+        body: body && JSON.stringify(body),
+        signal: AbortSignal.timeout(20_000),
+      }));
+    } catch (e) {
+      if (last) throw e;
+      await pause(300 * 3 ** attempt + Math.random() * 200);
+      continue;
+    }
+    if (res.ok) return res;
+    const data = (await res.json().catch(() => ({}))) as Json;
+    if (!last && TRANSIENT.has(res.status)) {
+      const after = Number(res.headers.get("retry-after"));
+      await pause(after > 0 && after <= 3 ? after * 1000 : 300 * 3 ** attempt + Math.random() * 200);
+      continue;
+    }
+    const hint = res.status === 403 ? " (Reconnect and allow every permission on Google's screen.)"
+      : res.status === 401 ? " (Google ended the sign-in. Reconnect the connector.)"
+      : res.status === 429 ? " (Google's rate limit. Wait a minute and ask again.)" : "";
+    throw new GoogleError(res.status, `Google Health API ${res.status}: ${data.error?.message ?? res.statusText}${hint}`);
+  }
+}
+
+/** Reads are safe to ask twice, so they are retried when Google is busy. Writes never go through here. */
+const call = async (token: string, path: string, body?: Json) =>
+  (await (await send(token, path, body, undefined, true)).json()) as Json;
+
+/** For writes: one attempt only, because a retried create stores a second copy. */
+const callOnce = async (token: string, path: string, body: Json, method?: string) =>
+  (await (await send(token, path, body, method, false)).json()) as Json;
 
 /** Data points for a date range (end inclusive), merged across devices by Google. */
 export async function points(token: string, type: string, start: string, end: string, limit = 1000) {
@@ -103,22 +162,49 @@ async function dailyTotals(token: string, type: string, start: string, end: stri
   // Google allows 14 days per request for calories and 90 for the rest.
   const max = type === "total-calories" ? 14 : 90;
   const stop = addDays(end, 1);
-  const out: Json[] = [];
-  for (let from = start; from < stop; from = addDays(from, max)) {
-    const to = addDays(from, max) < stop ? addDays(from, max) : stop;
-    const r = await call(token, `${type}/dataPoints:dailyRollUp`, { range: { start: civil(from), end: civil(to) }, windowSizeDays: 1 });
-    out.push(...(r.rollupDataPoints ?? []));
-  }
-  return out;
+  const chunks: [string, string][] = [];
+  for (let from = start; from < stop; from = addDays(from, max)) chunks.push([from, addDays(from, max) < stop ? addDays(from, max) : stop]);
+  // In parallel: turn() keeps this within Google's rate limit.
+  const pages = await Promise.all(chunks.map(([from, to]) =>
+    call(token, `${type}/dataPoints:dailyRollUp`, { range: { start: civil(from), end: civil(to) }, windowSizeDays: 1 })));
+  return pages.flatMap((r) => r.rollupDataPoints ?? []);
 }
 
-/** The user's own normal: averages over the 7 and 30 days before a date, with how many days had data. */
+/** Hours of each local day with any heart-rate reading: how long the band was worn. */
+async function wearHours(token: string, start: string, end: string): Promise<Record<string, number>> {
+  const chunks: [string, string][] = [];
+  // 30 days of hourly windows is 720, well within one page.
+  for (let from = start; from <= end; from = addDays(from, 30)) chunks.push([from, addDays(from, 30) <= end ? addDays(from, 30) : addDays(end, 1)]);
+  const pages = await Promise.all(chunks.map(([from, to]) =>
+    call(token, "heart-rate/dataPoints:rollUp", { range: { startTime: localMidnight(from), endTime: localMidnight(to) }, windowSize: "3600s" })));
+  const hours: Record<string, number> = {};
+  for (const p of pages.flatMap((r) => r.rollupDataPoints ?? [])) {
+    const t = Date.parse(p.startTime);
+    if (!p.heartRate || Number.isNaN(t)) continue;
+    const day = localTime(t).slice(0, 10);
+    hours[day] = (hours[day] ?? 0) + 1;
+  }
+  return hours;
+}
+
+/** Fewer hours than this with the band on makes a day's totals partial. */
+const FULL_DAY_HOURS = 20;
+/** Totals that only count while the band is worn. Nightly readings like resting heart rate are fine on short days. */
+const WEAR_TOTALS = ["steps", "distance_km", "calories_kcal", "active_zone_minutes"];
+
+/**
+ * The user's own normal: averages over the 7 and 30 days before a date, with how many days had data.
+ * Totals from days the band was worn only part of the time are left out, as they would pull the average down.
+ */
 function baseline(days: Record<string, Json>, before: string) {
   const out: Record<string, Json> = {};
   for (const n of [7, 30]) {
     const window = Array.from({ length: n }, (_, i) => days[addDays(before, -1 - i)] ?? {});
     for (const key of new Set(window.flatMap(Object.keys))) {
-      const values = window.map((d) => d[key]).filter((v) => typeof v === "number");
+      if (key === "wear_hours") continue;
+      const values = window
+        .map((d) => (d.partial_wear && WEAR_TOTALS.includes(key) ? undefined : d[key]))
+        .filter((v) => typeof v === "number");
       if (values.length)
         Object.assign((out[key] ??= {}), { [`avg_${n}d`]: num(values.reduce((a, b) => a + b, 0) / values.length), [`days_${n}d`]: values.length });
     }
@@ -127,8 +213,10 @@ function baseline(days: Record<string, Json>, before: string) {
 }
 
 export async function dailySummary(token: string, firstDay: string, end: string) {
+  // Compare the last complete day: today is still growing.
+  const before = end === today() ? addDays(end, -1) : end;
   // Read far enough back for the baseline, even when fewer days were asked for.
-  const start = addDays(end, -30) < firstDay ? addDays(end, -30) : firstDay;
+  const start = addDays(before, -30) < firstDay ? addDays(before, -30) : firstDay;
   const days: Record<string, Json> = {};
   for (let d = start; d <= end; d = addDays(d, 1)) days[d] = { date: d };
   const unavailable: Record<string, string> = {};
@@ -137,7 +225,7 @@ export async function dailySummary(token: string, firstDay: string, end: string)
   const total = async (type: string, pick: (v: Json) => Json) => {
     for (const r of await dailyTotals(token, type, start, end)) {
       const v = r[camel(type)];
-      if (v) put(isoDate(r.civilStartTime.date), pick(v));
+      if (v && r.civilStartTime?.date) put(isoDate(r.civilStartTime.date), pick(v));
     }
   };
   const daily = async (type: string, pick: (v: Json) => Json) => {
@@ -145,7 +233,7 @@ export async function dailySummary(token: string, firstDay: string, end: string)
   };
   const jobs: Record<string, Promise<void>> = {
     steps: total("steps", (v) => ({ steps: num(v.countSum) })),
-    distance: total("distance", (v) => ({ distance_km: num(Number(v.millimetersSum ?? 0) / 1e6) })),
+    distance: total("distance", (v) => ({ distance_km: km(v.millimetersSum) })),
     calories: total("total-calories", (v) => ({ calories_kcal: num(v.kcalSum) })),
     active_zone_minutes: total("active-zone-minutes", (v) => ({
       active_zone_minutes: ["FatBurn", "Cardio", "Peak"].reduce((s, z) => s + Number(v[`sumIn${z}HeartZone`] ?? 0), 0),
@@ -160,32 +248,45 @@ export async function dailySummary(token: string, firstDay: string, end: string)
     })),
     sleep: sleep(token, start, end).then((s) => {
       for (const x of s) {
-        const day = days[x.date];
-        if (day && x.minutes_asleep !== undefined) day.minutes_asleep = (day.minutes_asleep ?? 0) + x.minutes_asleep;
+        const day = x.date ? days[x.date] : undefined;
+        // Naps are kept apart, so one nap does not look like a long night.
+        const key = x.nap ? "nap_minutes" : "minutes_asleep";
+        if (day && x.minutes_asleep !== undefined) day[key] = (day[key] ?? 0) + x.minutes_asleep;
       }
     }),
   };
+  const wear = wearHours(token, start, end);
   const names = Object.keys(jobs);
   const results = await Promise.allSettled(Object.values(jobs));
   results.forEach((r, i) => {
     if (r.status === "rejected") unavailable[names[i]] = String(r.reason?.message ?? r.reason);
   });
   if (Object.keys(unavailable).length === names.length) throw new Error(Object.values(unavailable)[0]);
+  const withData = Object.values(days).filter((d) => Object.keys(d).length > 1);
+  const hours = await wear.catch((e) => void (unavailable.wear_hours = String(e?.message ?? e)));
+  for (const d of withData) {
+    if (d.date === today()) d.so_far = true;
+    else if (hours) {
+      d.wear_hours = hours[d.date] ?? 0;
+      if (d.wear_hours < FULL_DAY_HOURS) d.partial_wear = true;
+    }
+  }
   const all = Object.values(days).filter((d) => d.date >= firstDay);
   const recorded = all.filter((d) => Object.keys(d).length > 1);
-  if (days[today()] && Object.keys(days[today()]).length > 1) days[today()].so_far = true;
-  return { days: recorded, days_without_data: all.length - recorded.length, baseline: baseline(days, end), ...(Object.keys(unavailable).length && { unavailable }) };
+  return { days: recorded, days_without_data: all.length - recorded.length, baseline: baseline(days, before), ...(Object.keys(unavailable).length && { unavailable }) };
 }
 
 const clock = (c?: Json) =>
   c?.date && `${isoDate(c.date)} ${String(c.time?.hours ?? 0).padStart(2, "0")}:${String(c.time?.minutes ?? 0).padStart(2, "0")}`;
 
 /** Local time of a session's start or end. Google often leaves out the civil time, so use the UTC offset. */
-function local(interval: Json, edge: "start" | "end"): string {
-  const given = clock(interval[edge === "start" ? "civilStartTime" : "civilEndTime"]);
+function local(interval: Json | undefined, edge: "start" | "end"): string | undefined {
+  const given = clock(interval?.[edge === "start" ? "civilStartTime" : "civilEndTime"]);
   if (given) return given;
-  const t = Date.parse(interval[`${edge}Time`]);
-  const offset = parseInt(interval[`${edge}UtcOffset`], 10);
+  const t = Date.parse(interval?.[`${edge}Time`]);
+  // One entry with a broken time, say from another app, should not break the whole reply.
+  if (Number.isNaN(t)) return undefined;
+  const offset = parseInt(interval?.[`${edge}UtcOffset`], 10);
   if (!Number.isNaN(offset)) return new Date(t + offset * 1000).toISOString().slice(0, 16).replace("T", " ");
   return new Intl.DateTimeFormat("sv-SE", { timeZone: TZ(), dateStyle: "short", timeStyle: "short" }).format(t);
 }
@@ -202,14 +303,14 @@ function awakenings(s: Json) {
   return [
     ...(s.stages ?? []).filter((x: Json) => x.type === "AWAKE").map(span),
     ...(s.shortAwakenings ?? []).map((x: Json) => ({ ...span(x), short: true })),
-  ].sort((a, b) => a.from.localeCompare(b.from));
+  ].sort((a, b) => (a.from ?? "").localeCompare(b.from ?? ""));
 }
 
 /** Times are "none" for only the totals, "awake" to add awakenings, and "all" to add every stage too. */
 export async function sleep(token: string, start: string, end: string, times: "none" | "awake" | "all" = "none") {
   const { points: list } = await points(token, "sleep", start, end);
   return list.map((s) => ({
-    date: local(s.interval, "end").slice(0, 10),
+    date: local(s.interval, "end")?.slice(0, 10),
     fell_asleep: local(s.interval, "start"),
     woke_up: local(s.interval, "end"),
     nap: s.metadata?.nap ?? false,
@@ -254,30 +355,42 @@ export async function heartRate(token: string, date: string, minutes: number) {
     range: { startTime: localMidnight(date), endTime: localMidnight(addDays(date, 1)) },
     windowSize: `${minutes * 60}s`,
   });
+  // Sorted by the real time, not the label: on a daylight saving day an hour's label can repeat.
   return (r.rollupDataPoints ?? [])
-    .filter((p: Json) => p.heartRate)
+    .filter((p: Json) => p.heartRate && !Number.isNaN(Date.parse(p.startTime)))
+    .sort((a: Json, b: Json) => Date.parse(a.startTime) - Date.parse(b.startTime))
     .map((p: Json) => ({
       time: local.format(new Date(p.startTime)),
       avg: num(p.heartRate.beatsPerMinuteAvg),
       min: num(p.heartRate.beatsPerMinuteMin),
       max: num(p.heartRate.beatsPerMinuteMax),
-    }))
-    .sort((a: Json, b: Json) => a.time.localeCompare(b.time));
+    }));
 }
+
+/** Google's nutrient names that read better shorter, matching what log_food takes. */
+const NAMES: Record<string, string> = { DIETARY_FIBER: "fiber" };
+const TOTALLED = ["carbs_g", "fat_g", "protein_g", "fiber_g", "sugar_g"];
 
 export async function nutrition(token: string, start: string, end: string) {
   const [food, water] = await Promise.all([points(token, "nutrition-log", start, end), points(token, "hydration-log", start, end)]);
   const days: Record<string, Json> = {};
-  const add = (at: string, key: string, value?: number) => {
-    if (value === undefined) return;
+  const add = (at: string | undefined, key: string, value?: number) => {
+    if (value === undefined || !at) return;
     const date = at.slice(0, 10);
     const day = (days[date] ??= { date });
     day[key] = num((day[key] ?? 0) + value);
   };
-  const when = (x: Json): string => local(x.interval, "start");
+  // How many food entries each day has, and how many of them give each nutrient.
+  const counts: Record<string, Record<string, number>> = {};
+  const count = (at: string | undefined, keys: string[]) => {
+    if (!at) return;
+    const c = (counts[at.slice(0, 10)] ??= {});
+    for (const k of keys) c[k] = (c[k] ?? 0) + 1;
+  };
+  const when = (x: Json) => local(x.interval, "start");
   const foods = food.points.map((f) => {
     const nutrients: Record<string, number | undefined> = Object.fromEntries(
-      (f.nutrients ?? []).map((n: Json) => [`${String(n.nutrient).toLowerCase()}_g`, grams(n.quantity)]),
+      (f.nutrients ?? []).map((n: Json) => [`${NAMES[n.nutrient] ?? String(n.nutrient).toLowerCase()}_g`, grams(n.quantity)]),
     );
     const item = {
       id: f.id as string | undefined,
@@ -293,8 +406,17 @@ export async function nutrition(token: string, start: string, end: string) {
     add(item.time, "carbs_g", item.carbs_g);
     add(item.time, "fat_g", item.fat_g);
     add(item.time, "protein_g", nutrients.protein_g);
+    add(item.time, "fiber_g", nutrients.fiber_g);
+    add(item.time, "sugar_g", nutrients.sugar_g);
+    count(item.time, ["food_entries", ...TOTALLED.filter((k) => item[k as keyof typeof item] !== undefined || nutrients[k] !== undefined)]);
     return item;
   });
+  for (const [date, c] of Object.entries(counts)) {
+    days[date].food_entries = c.food_entries;
+    // A total that only some entries give is a floor, not the day's real amount.
+    const partial = TOTALLED.filter((k) => c[k] && c[k] < c.food_entries);
+    if (partial.length) days[date].partial_totals = partial;
+  }
   const drinks = water.points.map((w) => ({ id: w.id as string | undefined, time: when(w), water_ml: num(w.amountConsumed?.milliliters) }));
   for (const w of drinks) add(w.time, "water_ml", w.water_ml);
   return {
@@ -319,18 +441,20 @@ export async function mindfulness(token: string, start: string, end: string) {
 
 /** GPS track of one workout, thinned out evenly to at most maxPoints. */
 export async function route(token: string, id: string, maxPoints: number) {
-  const tcx = await (await send(token, `exercise/dataPoints/${id}:exportExerciseTcx?alt=media`)).text();
+  const tcx = await (await send(token, `exercise/dataPoints/${id}:exportExerciseTcx?alt=media`, undefined, "GET", true)).text();
   const track = [...tcx.matchAll(/<Trackpoint>([\s\S]*?)<\/Trackpoint>/g)].flatMap(([, x]) => {
     const get = (tag: string) => new RegExp(`<${tag}>\\s*([^<]+?)\\s*</${tag}>`).exec(x)?.[1];
     const lat = get("LatitudeDegrees");
     const lon = get("LongitudeDegrees");
     if (!lat || !lon) return [];
     const hr = /<HeartRateBpm[^>]*>\s*<Value>\s*(\d+)/.exec(x)?.[1];
-    return [{ time: get("Time"), lat: Number(lat), lon: Number(lon), altitude_m: num(get("AltitudeMeters")), distance_m: num(get("DistanceMeters")), hr_bpm: num(hr) }];
+    const t = Date.parse(get("Time") ?? "");
+    return [{ time: Number.isNaN(t) ? get("Time") : localTime(t), lat: Number(lat), lon: Number(lon), altitude_m: num(get("AltitudeMeters")), distance_m: num(get("DistanceMeters")), hr_bpm: num(hr) }];
   });
   if (!track.length) return { route: [], note: "This workout has no GPS track." };
   const n = Math.min(maxPoints, track.length);
-  const picked = Array.from({ length: n }, (_, i) => track[Math.round((i * (track.length - 1)) / (n - 1))]);
+  // With one point there is nothing to spread out (and n - 1 would be 0).
+  const picked = n === 1 ? [track[0]] : Array.from({ length: n }, (_, i) => track[Math.round((i * (track.length - 1)) / (n - 1))]);
   return { recorded_points: track.length, route: picked };
 }
 
@@ -339,7 +463,7 @@ export async function hourly(token: string, date: string) {
   const range = { startTime: localMidnight(date), endTime: localMidnight(addDays(date, 1)) };
   const kinds: [string, (v: Json) => Json][] = [
     ["steps", (v) => ({ steps: num(v.countSum) })],
-    ["distance", (v) => ({ distance_km: num(Number(v.millimetersSum ?? 0) / 1e6) })],
+    ["distance", (v) => ({ distance_km: km(v.millimetersSum) })],
     ["total-calories", (v) => ({ calories_kcal: num(v.kcalSum) })],
   ];
   const results = await Promise.allSettled(
@@ -367,18 +491,24 @@ export async function raw(token: string, type: string, start: string, end: strin
   const perMinute = (INTERVAL as readonly string[]).includes(type);
   // Most minutes are zero, so read them all and apply the limit afterwards.
   const r = await points(token, type, start, end, perMinute ? 11_000 : limit);
-  const rows = r.points
-    .filter((p) => p.count !== "0" && p.millimeters !== "0")
-    .map(({ interval, sampleTime, date, ...values }) => {
-      if (date) return { date: isoDate(date), ...values };
+  // Google sends int64 values as strings: give numbers back, so "0" and 0 are both seen as zero.
+  const numbers = (values: Json) => Object.fromEntries(Object.entries(values).map(([k, v]) =>
+    [k, typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v]));
+  const rows: Json[] = r.points
+    .map(({ interval, sampleTime, date, ...values }): Json | undefined => {
+      if (date) return { date: isoDate(date), ...numbers(values) };
       const at = interval ? [interval.startTime, interval.startUtcOffset] : [sampleTime?.physicalTime, sampleTime?.utcOffset];
       const t = Date.parse(at[0]);
+      if (Number.isNaN(t)) return undefined;
       const offset = parseInt(at[1], 10);
       return {
         time: Number.isNaN(offset) ? localTime(t) : new Date(t + offset * 1000).toISOString().slice(0, 19).replace("T", " "),
-        ...values,
+        ...numbers(values),
       };
-    });
+    })
+    .filter((p): p is Json => !!p && p.count !== 0 && p.millimeters !== 0)
+    // Google does not promise an order, so sort here.
+    .sort((a, b) => String(b.time ?? b.date).localeCompare(String(a.time ?? a.date)));
   return { order: "newest first", points: rows.slice(0, limit), truncated: r.truncated || rows.length > limit };
 }
 
@@ -429,16 +559,24 @@ const foodBody = (f: Food, meal: string, interval: Json) => ({
 
 const reason = (e: unknown) => (e instanceof Error ? e.message : "Unknown error");
 
+/** Google gave no clear answer, so the write may or may not have happened. */
+class Unsure extends Error {}
+
+/** Said when Google accepted an entry but has not given its id yet. */
+const NO_ID_YET = "Google accepted it but has not given its id yet. Find it with get_nutrition before changing it. Do not log it again.";
+
 /** Never retried: Google would store a second copy. */
 async function write(token: string, path: string, body: Json, method = "POST"): Promise<string | undefined> {
   let op: Json;
   try {
-    op = await call(token, path, body, method);
+    op = await callOnce(token, path, body, method);
   } catch (e) {
-    if (e instanceof Error && e.message.startsWith("Google Health API 4")) throw e;
-    throw new Error(`No clear answer from Google (${reason(e)}). It may or may not have been saved. Check get_nutrition before trying again.`);
+    // A 4xx means Google refused it, so nothing was saved.
+    if (e instanceof GoogleError && e.status < 500) throw e;
+    throw new Unsure(`No clear answer from Google (${reason(e)}). It may or may not have been saved. Check get_nutrition before trying again.`);
   }
   if (op.error) throw new Error(`Google refused it: ${op.error.message ?? "unknown reason"}`);
+  // done: false means Google is still working on it, and the new entry is not in the answer yet.
   return String(op.response?.name ?? "").split("/").pop() || undefined;
 }
 
@@ -446,33 +584,44 @@ export async function logFood(token: string, foods: Food[], meal: string, time?:
   const interval = instant(time);
   foods.forEach(checkFood);
   const saved: Json[] = [];
-  for (const f of foods) {
+  for (const [i, f] of foods.entries()) {
     try {
       saved.push({ id: await write(token, `${TYPE.food}/dataPoints`, foodBody(f, meal, interval)), ...f });
     } catch (e) {
-      if (!saved.length) throw e;
-      return { saved, not_saved: foods.slice(saved.length).map((x) => x.name), problem: reason(e) };
+      if (!saved.length && !(e instanceof Unsure)) throw e;
+      // The item that failed may have been saved after all, so it is not listed as not saved.
+      const unsure = e instanceof Unsure ? { maybe_saved: [f.name] } : {};
+      const rest = foods.slice(i + (e instanceof Unsure ? 1 : 0)).map((x) => x.name);
+      return { saved, ...unsure, ...(rest.length && { not_saved: rest }), problem: reason(e) };
     }
   }
-  return { saved, meal, time: localTime(Date.parse(interval.startTime)).slice(0, 16), total_kcal: num(foods.reduce((s, f) => s + f.calories_kcal, 0)) };
+  const pending = saved.some((x) => !x.id);
+  return { saved, meal, time: localTime(Date.parse(interval.startTime)).slice(0, 16), total_kcal: num(foods.reduce((s, f) => s + f.calories_kcal, 0)), ...(pending && { note: NO_ID_YET }) };
 }
 
 export async function logWater(token: string, ml: number, time?: string) {
   const interval = instant(time);
   const id = await write(token, `${TYPE.water}/dataPoints`, { hydrationLog: { interval, amountConsumed: { milliliters: ml } } });
-  return { saved: { id, water_ml: ml, time: localTime(Date.parse(interval.startTime)).slice(0, 16) } };
+  return { saved: { id, water_ml: ml, time: localTime(Date.parse(interval.startTime)).slice(0, 16) }, ...(!id && { note: NO_ID_YET }) };
 }
 
 /** Loads an entry, and refuses it unless this app created it. */
 async function own(token: string, kind: LogKind, id: string): Promise<Json> {
-  const p = await call(token, `${TYPE[kind]}/dataPoints/${id}`);
+  let p: Json;
+  try {
+    p = await call(token, `${TYPE[kind]}/dataPoints/${id}`);
+  } catch (e) {
+    if (e instanceof GoogleError && e.status === 404)
+      throw new Error(`Entry ${id} was not found. It may already be deleted, or the id is wrong. Check get_nutrition for the current ids.`);
+    throw e;
+  }
   if (p.dataSource?.application?.googleWebClientId !== env("GOOGLE_CLIENT_ID"))
     throw new Error(`Entry ${id} was not created here, so it can only be changed in the app that made it.`);
   return p;
 }
 
 async function remove(token: string, kind: LogKind, names: string[]) {
-  const op = await call(token, `${TYPE[kind]}/dataPoints:batchDelete`, { names });
+  const op = await callOnce(token, `${TYPE[kind]}/dataPoints:batchDelete`, { names });
   if (op.error) throw new Error(`Google refused it: ${op.error.message ?? "unknown reason"}`);
 }
 
@@ -517,5 +666,5 @@ export async function editFood(token: string, id: string, change: Partial<Food> 
   } catch (e) {
     return { updated: { id: newId, ...food }, problem: `The new version is saved, but the old one (${id}) could not be deleted, so both now count. Delete the old one. ${reason(e)}` };
   }
-  return { updated: { id: newId, ...food }, note: "The entry has a new id." };
+  return { updated: { id: newId, ...food }, note: newId ? "The entry has a new id." : NO_ID_YET };
 }

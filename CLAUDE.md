@@ -11,26 +11,34 @@ The GitHub repo is public: never commit secrets or health data.
 - `src/mcp.ts`: the tools
 - `test/server.test.ts`: end-to-end tests with a real MCP client and a fake Google
 - Check with `npm install && npm run typecheck && npm test`
+- On Windows, TypeScript 7 crashes when the folder path is very long. Run the typecheck from a short path (for example a `subst` drive) if it says lib.d.ts does not exist
 - Env vars are in `.env.example`; real values live only in Vercel
 
 ## State
-- Version 1.2.0 adds awakening times, sleep stage times (`detail`) and personal baselines. 9 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
-- Not tested with real data yet: awakening times, out-of-bed times, GPS routes, mindfulness, ChatGPT.
+- Version 1.2.1 makes the server sturdier: rate limiting with retries for reads, partial-wear days, naps kept apart, and clearer answers when a write is unsure. 9 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
+- Tested with real data on 2026-12-31: awakening times, food and water log, edit and delete.
+- Not tested with real data yet: out-of-bed times, GPS routes, mindfulness (no sessions recorded yet), ChatGPT.
 - If the Google app is in Testing status, the login ends every 7 days. Publishing it to "In production" avoids that.
 
 ## Rules for writes
 - The chat app reads the photo and estimates calories. This server only gets numbers.
 - Change or delete only entries whose `dataSource.application.googleWebClientId` is ours.
-- Never retry a create: Google assigns the ID, so a retry stores a second copy.
+- Never retry a create: Google assigns the ID, so a retry stores a second copy. Writes go through `callOnce`; only reads go through `call`, which retries on 429 and 5xx.
+- When a write times out or gets a 5xx, it may or may not have been saved: report it as `maybe_saved`, never as `not_saved`.
 - Google cannot update a custom food, so an edit saves the new version, then deletes the old one. Water uses PATCH.
 - Create returns an Operation; the new entry is in `response`.
 - `READ_ONLY=true` removes the write tools and the write scope.
 
 ## Google API quirks
 - Sleep and workouts come without civil times: use the UTC offset.
-- `shortAwakenings` are separate from the AWAKE stages and can overlap other stages. `outOfBedSegments` is named in the docs without a shape. There is no documented sleep score field.
+- `shortAwakenings` are separate from the AWAKE stages and can overlap other stages. `outOfBedSegments` has the same shape as a stage: start and end times with UTC offsets. There is no sleep score field.
 - Skin temperature baseline is the string "NaN" for the first nights.
-- Steps and distance have 1440 readings a day, mostly zeros.
+- Steps and distance have 1440 readings a day, mostly zeros. Int64 values come back as strings.
+- Limits: 5 requests a second and 300 a minute per user. `turn()` in health.ts keeps to that.
+- Active zone minutes already count cardio and peak minutes double, so adding the three zones gives the app's total.
+- Calories, steps and distance only exist while the band is worn, so a short day looks inactive. `wear_hours` counts hours with a heart-rate reading; under 20 is `partial_wear`, and those totals are kept out of baselines.
+- `reconcile` has no documented order: sort results yourself.
 
 ## Other ideas
-Compare two periods, one-day timeline of everything, last sync time, pace and elevation for GPS routes, log weight and workouts, saved regular meals (needs a small database), calories eaten vs burned, weekly review prompt.
+Planned next: food lookup (USDA FoodData Central, Open Food Facts), weather and air quality (Open-Meteo), calories eaten vs burned, compare two periods. Do not use the Strava API.
+Later: move to MCP SDK v2 (v1 gets fixes until about late January 2027), structured output, last sync time and battery (`pairedDevices`), VO2 max, pace and elevation for workouts, log weight, one-day timeline, saved regular meals (needs a small database), weekly review prompt.

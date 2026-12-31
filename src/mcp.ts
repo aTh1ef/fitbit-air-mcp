@@ -33,7 +33,7 @@ async function reply(work: () => Promise<Record<string, unknown>>) {
 
 function build(token: string): McpServer {
   const server = new McpServer(
-    { name: "fitbit-air", version: "1.2.0" },
+    { name: "fitbit-air", version: "1.2.1" },
     {
       instructions:
         "The user's own Fitbit data. Fitbit readings are read-only; food and water can also be logged. When the user sends a photo of food or a drink, or says what they had, use log_food or log_water as described there. Start with get_daily_summary for trends. A missing value means nothing was recorded, not zero. Data is as fresh as the last sync from the phone app.",
@@ -43,7 +43,12 @@ function build(token: string): McpServer {
 
   server.registerTool("get_daily_summary", {
     title: "Daily summary",
-    description: "One row per day: steps, distance, calories, active zone minutes, sleep, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out. so_far marks today, whose totals are still growing, so leave it out of averages. baseline holds the user's own average for each metric over the 7 and 30 days before end_date: compare the last day with it to spot anything unusual. days_7d and days_30d say how many days had data, so call a baseline from only a few days rough. Up to 90 days.",
+    description: [
+      "One row per day: steps, distance, calories burned, active zone minutes, night sleep and naps, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out.",
+      "so_far marks today, whose totals are still growing: never compare it with the baseline or put it in averages.",
+      "wear_hours is how many hours the band had a heart-rate reading. partial_wear marks days under 20 hours, whose steps, distance, calories and active zone minutes are too low, so say so instead of calling the day inactive.",
+      "baseline holds the user's own average over the 7 and 30 days before baseline.before, which is the last complete day: compare that day with it to spot anything unusual. Partial-wear days are left out of the activity averages. days_7d and days_30d say how many days had data, so call a baseline from only a few days rough. Up to 90 days.",
+    ].join(" "),
     inputSchema: range, annotations: readOnly,
   }, (a) => reply(async () => { const { start, end } = resolve(a, 90); return health.dailySummary(token, start, end); }));
 
@@ -76,7 +81,7 @@ function build(token: string): McpServer {
     description: "Average, minimum and maximum heart rate across one day, in fixed time windows.",
     inputSchema: {
       date: date.optional().describe("YYYY-MM-DD. Default: today."),
-      window_minutes: z.number().int().min(1).max(240).default(30).describe("Size of each time window in minutes."),
+      window_minutes: z.number().int().min(5).max(240).default(30).describe("Size of each time window in minutes. 5 minutes gives 288 rows, so use larger windows for a whole-day view."),
     },
     annotations: readOnly,
   }, (a) => reply(async () => { const d = a.date ?? health.today(); return { date: d, heart_rate: await health.heartRate(token, d, a.window_minutes) }; }));
@@ -100,7 +105,7 @@ function build(token: string): McpServer {
 
   server.registerTool("get_nutrition", {
     title: "Food and water",
-    description: "Food and water the user logged, with totals per day and the id of each entry. Only covers what was logged, so a low total may mean missing entries. Up to 31 days.",
+    description: "Food and water the user logged, with totals per day and the id of each entry. Only covers what was logged, so a low total may mean missing entries. food_entries counts the day's food entries. partial_totals names totals that only some entries gave, so they are less than the real amount. Up to 31 days.",
     inputSchema: range, annotations: readOnly,
   }, (a) => reply(async () => { const { start, end } = resolve(a, 31); return health.nutrition(token, start, end); }));
 
