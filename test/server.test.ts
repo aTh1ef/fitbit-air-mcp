@@ -178,7 +178,7 @@ test("a real MCP client can use every tool", async () => {
   const { tokens } = await login();
   const client = new Client({ name: "test", version: "1" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), { requestInit: { headers: { authorization: `Bearer ${tokens.access_token}` } } }));
-  assert.equal((await client.listTools()).tools.length, 18);
+  assert.equal((await client.listTools()).tools.length, 20);
   const run = async (name: string, args = {}) => {
     const r: any = await client.callTool({ name, arguments: args });
     return { error: r.isError, text: r.content[0].text, get data() { return JSON.parse(r.content[0].text); } };
@@ -333,7 +333,7 @@ test("busy reads are asked again, writes never are", async () => {
 test("READ_ONLY removes writing", async () => {
   process.env.READ_ONLY = "true";
   const { client, run } = await connect();
-  assert.equal((await client.listTools()).tools.length, 13);
+  assert.equal((await client.listTools()).tools.length, 15);
   assert.equal((await run("log_water", { water_ml: 250 })).error, true);
   assert.equal(calls.length, 0);
 });
@@ -642,4 +642,71 @@ test("a barcode gives that product, or says it is unknown", async () => {
   assert.match((await run("lookup_food", { barcode: "12345678" })).text, /not available right now/);
   assert.equal((await run("lookup_food", {})).error, true);
   assert.equal(calls.length, 0);
+});
+
+test("a workout gives pace, climb, zones and splits", async () => {
+  const { run } = await connect();
+  const metrics = { distanceMillimeters: 2_500_000, elevationGainMillimeters: 12_400, averageHeartRateBeatsPerMinute: "110", heartRateZoneDurations: { lightTime: "600s", moderateTime: "900s", vigorousTime: "0s" }, mobilityMetrics: { avgCadenceStepsPerMinute: 105.4 } };
+  const split = (mm: number, s: string) => ({ activeDuration: s, metricsSummary: { distanceMillimeters: mm, averageHeartRateBeatsPerMinute: "108" } });
+  let type = "WALKING";
+  failOn = (_m, p) => { if (p.includes("/exercise/")) return Response.json({ dataPoints: [{ exercise: { exerciseType: type, activeDuration: "1812s", interval: { civilStartTime: at(27, 18) }, metricsSummary: metrics, splits: [split(1_000_000, "725s"), split(1_000_000, "719.6s")] } }] }); };
+  const w = (await run("get_workouts", { ...day27, splits: true })).data.workouts[0];
+  assert.deepEqual([w.pace_min_per_km, w.speed_kmh, w.elevation_gain_m, w.cadence_steps_per_min], ["12:05", 4.97, 12.4, 105.4]);
+  assert.deepEqual(w.hr_zone_minutes, { light: 10, moderate: 15, vigorous: 0 });
+  assert.deepEqual(w.splits.map((s: any) => s.pace_min_per_km), ["12:05", "12:00"]);
+  assert.equal((await run("get_workouts", day27)).data.workouts[0].splits, undefined);
+  type = "BIKING";
+  const b = (await run("get_workouts", day27)).data.workouts[0];
+  assert.deepEqual([b.pace_min_per_km, b.speed_kmh], [undefined, 4.97]);
+  assert.match((await run("get_workouts", { start_date: "2026-12-01", end_date: "2026-12-27", splits: true })).text, /at most 14 days/);
+});
+
+test("a day is told in time order, even when part of it is missing", async () => {
+  const { run } = await connect();
+  nap = true;
+  const d = (await run("get_day_timeline", { date: "2026-12-27" })).data;
+  assert.deepEqual(d.events.map((e: any) => [e.time, e.event]), [
+    ["02:30", "woke up"], ["09:00", "water"], ["09:00", "mindfulness"], ["13:00", "lunch"], ["14:00", "nap started"], ["14:40", "nap ended"], ["18:00", "workout"],
+  ]);
+  const lunch = d.events.find((e: any) => e.event === "lunch");
+  assert.deepEqual([lunch.foods, lunch.calories_kcal], [["Rice", "Rice"], 550.5]);
+  assert.deepEqual(d.hours[0], { hour: "08:00", steps: 100, calories_kcal: 80.5, avg_hr_bpm: 70 });
+  failOn = (_m, p) => { if (p.includes("/exercise/")) return refuse(); };
+  const less = (await run("get_day_timeline", { date: "2026-12-27" })).data;
+  assert.match(less.unavailable.workouts, /400/);
+  assert.equal(less.events.length, 6);
+  failOn = refuse;
+  assert.equal((await run("get_day_timeline", { date: "2026-12-27" })).error, true);
+  assert.match((await run("get_day_timeline", { date: "2099-01-01" })).text, /future/);
+});
+
+test("the weekly review covers complete days and says how much data there is", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-29T08:00:00Z") });
+  const { client, run } = await connect();
+  outside = (u) => u.hostname.startsWith("air") ? Response.json({ hourly: { time: [] } }) : daily(["2026-12-27"]);
+  const r = (await run("get_weekly_review")).data;
+  assert.deepEqual([r.week.start, r.week.end, r.week_before.start, r.week_before.end], ["2026-12-22", "2026-12-28", "2026-12-15", "2026-12-21"]);
+  assert.deepEqual(r.coverage, { days_with_data: 1, full_wear_days: 1, days_with_food_logged: 1 });
+  assert.deepEqual(r.eaten_vs_burned, { days: 1, eaten_kcal: 550.5, burned_kcal: 2210.4 });
+  assert.equal(r.metrics.steps.rough, true);
+  assert.equal(r.workouts[0].name, "Running");
+  assert.equal(r.weather.days[0].high_c, 31.3);
+  outside = () => new Response("busy", { status: 503 });
+  const dry = (await run("get_weekly_review")).data;
+  assert.equal(dry.coverage.days_with_data, 1);
+  assert.match(dry.weather.unavailable, /not available/);
+  assert.match((await run("get_weekly_review", { end_date: "2026-12-29" })).text, /not over yet/);
+  const prompt = await client.getPrompt({ name: "weekly_review" });
+  assert.match((prompt.messages[0].content as any).text, /get_weekly_review/);
+});
+
+test("sleep efficiency and cardio fitness are in the daily summary", async () => {
+  const { run } = await connect();
+  const night = (from: string, to: string, asleep: string, bed: string) => ({ sleep: { interval: { startTime: `2026-12-26T${from}:00Z`, startUtcOffset: "14400s", endTime: `2026-12-26T${to}:00Z`, endUtcOffset: "14400s" }, summary: { minutesAsleep: asleep, minutesInSleepPeriod: bed } } });
+  failOn = (_m, p) => {
+    if (p.includes("/sleep/")) return Response.json({ dataPoints: [night("22:00", "22:50", "40", "50"), night("20:30", "22:00", "360", "400")] });
+    if (p.includes("/daily-vo2-max/")) return Response.json({ dataPoints: [{ dailyVo2Max: { date: D(27), vo2Max: 41.26, cardioFitnessLevel: "GOOD" } }] });
+  };
+  const d = (await run("get_daily_summary", day27)).data.days[0];
+  assert.deepEqual([d.minutes_asleep, d.sleep_efficiency_pct, d.vo2_max, d.cardio_fitness], [400, 90, 41.26, "good"]);
 });

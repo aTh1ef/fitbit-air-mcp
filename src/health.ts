@@ -273,12 +273,15 @@ async function readDays(token: string, start: string, end: string) {
       skin_temp_vs_baseline_c:
         num(v.nightlyTemperatureCelsius - v.baselineTemperatureCelsius),
     })),
+    vo2_max: daily("daily-vo2-max", (v) => ({ vo2_max: num(v.vo2Max), cardio_fitness: v.cardioFitnessLevel && String(v.cardioFitnessLevel).toLowerCase() })),
     sleep: sleep(token, start, end).then((s) => {
       for (const x of s) {
         const day = x.date ? days[x.date] : undefined;
         // Naps are kept apart, so one nap does not look like a long night.
         const key = x.nap ? "nap_minutes" : "minutes_asleep";
         if (day && x.minutes_asleep !== undefined) day[key] = (day[key] ?? 0) + x.minutes_asleep;
+        // With a night in two parts, the longer part speaks for it.
+        if (day && !x.nap && x.efficiency_pct !== undefined && x.minutes_asleep! * 2 >= day.minutes_asleep) day.sleep_efficiency_pct = x.efficiency_pct;
       }
     }),
   };
@@ -344,6 +347,9 @@ function awakenings(s: Json) {
   ].sort((a, b) => (a.from ?? "").localeCompare(b.from ?? ""));
 }
 
+/** One number as a percentage of another. */
+const share = (part: unknown, whole: unknown) => (Number(whole) > 0 && part !== undefined ? num((Number(part) / Number(whole)) * 100) : undefined);
+
 /** Times are "none" for only the totals, "awake" to add awakenings, and "all" to add every stage too. */
 export async function sleep(token: string, start: string, end: string, times: "none" | "awake" | "all" = "none") {
   const { points: list } = await points(token, "sleep", start, end);
@@ -354,6 +360,7 @@ export async function sleep(token: string, start: string, end: string, times: "n
     nap: s.metadata?.nap ?? false,
     minutes_asleep: num(s.summary?.minutesAsleep),
     minutes_awake: num(s.summary?.minutesAwake),
+    efficiency_pct: share(s.summary?.minutesAsleep, s.summary?.minutesInSleepPeriod),
     minutes_to_fall_asleep: num(s.summary?.minutesToFallAsleep),
     minutes_after_wake_up: num(s.summary?.minutesAfterWakeUp),
     stage_minutes: Object.fromEntries((s.summary?.stagesSummary ?? []).map((x: Json) => [String(x.type).toLowerCase(), num(x.minutes)])),
@@ -366,11 +373,24 @@ export async function sleep(token: string, start: string, end: string, times: "n
   }));
 }
 
-export async function workouts(token: string, start: string, end: string) {
+const ON_FOOT = /WALK|RUN|HIK|TREADMILL|TREK/;
+/** Pace as minutes and seconds per km, such as "12:05". */
+function pace(seconds: number, km: number | undefined): string | undefined {
+  if (!km || km < 0.05 || !(seconds > 0)) return undefined;
+  const s = Math.round(seconds / km);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+/** Google's "123.4s" as seconds. */
+const secs = (d: unknown) => (typeof d === "string" ? parseFloat(d) : NaN);
+const minutes = (d: unknown) => num(secs(d) / 60);
+
+export async function workouts(token: string, start: string, end: string, splits = false) {
   const { points: list } = await points(token, "exercise", start, end);
   return list.map((e) => {
     const m = e.metricsSummary ?? {};
     const seconds = e.activeDuration ? parseFloat(e.activeDuration) : (Date.parse(e.interval?.endTime) - Date.parse(e.interval?.startTime)) / 1000;
+    const distance = km(m.distanceMillimeters), z = m.heartRateZoneDurations;
+    const parts = (e.splits?.length ? e.splits : e.splitSummaries) ?? [];
     return {
       id: e.id,
       has_gps: e.exerciseMetadata?.hasGps ?? false,
@@ -378,11 +398,21 @@ export async function workouts(token: string, start: string, end: string) {
       type: e.exerciseType,
       start: local(e.interval, "start"),
       duration_min: num(seconds / 60),
-      distance_km: m.distanceMillimeters === undefined ? undefined : num(m.distanceMillimeters / 1e6),
+      distance_km: distance,
+      pace_min_per_km: ON_FOOT.test(e.exerciseType) ? pace(seconds, distance) : undefined,
+      speed_kmh: distance && seconds > 0 ? num(distance / (seconds / 3600)) : undefined,
+      elevation_gain_m: m.elevationGainMillimeters === undefined ? undefined : num(Number(m.elevationGainMillimeters) / 1000),
+      cadence_steps_per_min: num(m.mobilityMetrics?.avgCadenceStepsPerMinute),
+      hr_zone_minutes: z && { light: minutes(z.lightTime), moderate: minutes(z.moderateTime), vigorous: minutes(z.vigorousTime), peak: minutes(z.peakTime) },
       calories_kcal: num(m.caloriesKcal),
       avg_hr_bpm: num(m.averageHeartRateBeatsPerMinute),
       active_zone_minutes: num(m.activeZoneMinutes),
       steps: num(m.steps),
+      ...(splits && parts.length > 0 && { splits: parts.map((s: Json) => {
+        const sm = s.metricsSummary ?? {}, part = km(sm.distanceMillimeters);
+        const time = s.activeDuration ? secs(s.activeDuration) : (Date.parse(s.endTime) - Date.parse(s.startTime)) / 1000;
+        return { distance_km: part, duration_min: num(time / 60), pace_min_per_km: ON_FOOT.test(e.exerciseType) ? pace(time, part) : undefined, avg_hr_bpm: num(sm.averageHeartRateBeatsPerMinute) };
+      }) }),
     };
   });
 }
@@ -545,28 +575,38 @@ type Period = { start: string; end: string };
 /** Fewer days than this and an average says little. */
 const FEW_DAYS = 4;
 
+/** Every day of a period with its food, and the averages of its complete days. */
+async function readPeriod(token: string, { start, end: last }: Period) {
+  const end = last > today() ? today() : last;
+  if (start > end) throw new Error("That is in the future.");
+  const [{ days, unavailable }, food] = await Promise.all([
+    readDays(token, start, end),
+    nutrition(token, start, end).catch(reason),
+  ]);
+  if (typeof food === "string") unavailable.nutrition = food;
+  else for (const f of food.daily_totals) if (days[f.date]) Object.assign(days[f.date], { calories_eaten_kcal: f.calories_eaten_kcal, protein_eaten_g: f.protein_g, water_ml: f.water_ml });
+  return summarise(Object.values(days), start, end, unavailable);
+}
+
+function summarise(days: Json[], start: string, end: string, unavailable: Record<string, string>) {
+  // Today is still growing, so it would pull its period down.
+  const whole = days.filter((d) => d.date !== today());
+  const averages: Record<string, { avg: number; days: number }> = {};
+  for (const key of new Set(whole.flatMap(Object.keys))) {
+    if (key === "wear_hours") continue;
+    const list = whole.filter((d) => !(d.partial_wear && WEAR_TOTALS.includes(key))).map((d) => d[key]).filter((v) => typeof v === "number");
+    if (list.length) averages[key] = { avg: mean(list), days: list.length };
+  }
+  return { whole, averages, unavailable, info: { start, end, partial_wear_days: whole.filter((d) => d.partial_wear).length, ...(end === today() && { today_left_out: true }) } };
+}
+
 /** Averages of every daily metric over two periods, with the change from the first to the second. */
 export async function comparePeriods(token: string, a: Period, b: Period) {
-  const read = async ({ start, end: last }: Period) => {
-    const end = last > today() ? today() : last;
-    if (start > end) throw new Error("That is in the future.");
-    const [{ days, unavailable }, food] = await Promise.all([
-      readDays(token, start, end),
-      nutrition(token, start, end).catch(reason),
-    ]);
-    if (typeof food === "string") unavailable.nutrition = food;
-    else for (const f of food.daily_totals) if (days[f.date]) Object.assign(days[f.date], { calories_eaten_kcal: f.calories_eaten_kcal, protein_eaten_g: f.protein_g, water_ml: f.water_ml });
-    // Today is still growing, so it would pull its period down.
-    const whole = Object.values(days).filter((d) => d.date !== today());
-    const averages: Record<string, { avg: number; days: number }> = {};
-    for (const key of new Set(whole.flatMap(Object.keys))) {
-      if (key === "wear_hours") continue;
-      const list = whole.filter((d) => !(d.partial_wear && WEAR_TOTALS.includes(key))).map((d) => d[key]).filter((v) => typeof v === "number");
-      if (list.length) averages[key] = { avg: mean(list), days: list.length };
-    }
-    return { averages, unavailable, info: { start, end, partial_wear_days: whole.filter((d) => d.partial_wear).length, ...(end === today() && { today_left_out: true }) } };
-  };
-  const [first, second] = await Promise.all([read(a), read(b)]);
+  return compare(...(await Promise.all([readPeriod(token, a), readPeriod(token, b)])));
+}
+
+type Read = ReturnType<typeof summarise>;
+function compare(first: Read, second: Read) {
   const metrics: Record<string, Json> = {};
   for (const key of new Set([...Object.keys(first.averages), ...Object.keys(second.averages)])) {
     const x = first.averages[key], y = second.averages[key];
@@ -580,6 +620,86 @@ export async function comparePeriods(token: string, a: Period, b: Period) {
   }
   const unavailable = { ...first.unavailable, ...second.unavailable };
   return { first: first.info, second: second.info, metrics, ...(Object.keys(unavailable).length && { unavailable }) };
+}
+
+/** The 7 days up to `end`, next to the 7 days before them. */
+export async function weekInReview(token: string, end: string) {
+  const start = addDays(end, -6);
+  // Both weeks in one go: half the requests, so half the wait.
+  const [both14, done] = await Promise.all([
+    readPeriod(token, { start: addDays(start, -7), end }),
+    workouts(token, start, end).catch(reason),
+  ]);
+  const before = summarise(both14.whole.filter((d) => d.date < start), addDays(start, -7), addDays(start, -1), both14.unavailable);
+  const week = summarise(both14.whole.filter((d) => d.date >= start), start, end, both14.unavailable);
+  const { first, second, ...change } = compare(before, week);
+  const days = week.whole.filter((d) => Object.keys(d).length > 1);
+  const top = (key: string, sign: 1 | -1) => {
+    const list = days.filter((d) => typeof d[key] === "number" && !(d.partial_wear && WEAR_TOTALS.includes(key))).sort((a, b) => sign * (b[key] - a[key]));
+    return list.length > 1 ? { date: list[0].date, [key]: list[0][key] } : undefined;
+  };
+  const both = days.filter((d) => d.calories_eaten_kcal !== undefined && d.calories_kcal !== undefined && !d.partial_wear);
+  const unavailable = { ...change.unavailable, ...(typeof done === "string" && { workouts: done }) };
+  return {
+    week: second, week_before: first, metrics: change.metrics, days,
+    stand_out: { most_steps: top("steps", 1), fewest_steps: top("steps", -1), longest_night: top("minutes_asleep", 1), shortest_night: top("minutes_asleep", -1) },
+    workouts: typeof done === "string" ? undefined : done,
+    coverage: {
+      days_with_data: days.length, full_wear_days: days.filter((d) => d.wear_hours >= FULL_DAY_HOURS).length,
+      days_with_food_logged: days.filter((d) => d.calories_eaten_kcal !== undefined).length,
+    },
+    eaten_vs_burned: both.length ? { days: both.length, eaten_kcal: mean(both.map((d) => d.calories_eaten_kcal)), burned_kcal: mean(both.map((d) => d.calories_kcal)) } : null,
+    ...(Object.keys(unavailable).length && { unavailable }),
+  };
+}
+
+/** Everything recorded on one day, in time order. */
+export async function timeline(token: string, date: string) {
+  if (date > today()) throw new Error("That is in the future.");
+  const jobs = {
+    // The night before ends on this day, and the next one can start on it.
+    sleep: sleep(token, date, addDays(date, 1)),
+    workouts: workouts(token, date, date),
+    food_and_water: nutrition(token, date, date),
+    mindfulness: mindfulness(token, date, date),
+    activity: hourly(token, date),
+    heart_rate: heartRate(token, date, 60),
+  };
+  const names = Object.keys(jobs) as (keyof typeof jobs)[];
+  const results = await Promise.allSettled(Object.values(jobs));
+  if (results.every((r) => r.status === "rejected")) throw (results[0] as PromiseRejectedResult).reason;
+  const unavailable = Object.fromEntries(results.flatMap((r, i) => (r.status === "rejected" ? [[names[i], reason(r.reason)]] : [])));
+  const got = <K extends keyof typeof jobs>(k: K) => {
+    const r = results[names.indexOf(k)];
+    return r.status === "fulfilled" ? (r.value as Awaited<(typeof jobs)[K]>) : undefined;
+  };
+
+  const events: Json[] = [];
+  for (const s of got("sleep") ?? []) {
+    const night = { minutes_asleep: s.minutes_asleep, efficiency_pct: s.efficiency_pct };
+    if (s.fell_asleep?.startsWith(date)) events.push({ time: s.fell_asleep, event: s.nap ? "nap started" : "fell asleep", ...(s.woke_up?.startsWith(date) && s.nap && night) });
+    if (s.woke_up?.startsWith(date)) events.push({ time: s.woke_up, event: s.nap ? "nap ended" : "woke up", ...(!s.nap && night) });
+  }
+  for (const w of got("workouts") ?? [])
+    events.push({ time: w.start, event: "workout", name: w.name, duration_min: w.duration_min, distance_km: w.distance_km, pace_min_per_km: w.pace_min_per_km, avg_hr_bpm: w.avg_hr_bpm, calories_kcal: w.calories_kcal });
+  const meals: Record<string, Json> = {};
+  for (const f of got("food_and_water")?.foods ?? []) {
+    const m = (meals[`${f.time} ${f.meal}`] ??= { time: f.time, event: f.meal ?? "food", foods: [], calories_kcal: 0 });
+    m.foods.push(f.food);
+    m.calories_kcal = num(m.calories_kcal + (f.calories_kcal ?? 0));
+  }
+  events.push(...Object.values(meals));
+  for (const w of got("food_and_water")?.water ?? []) events.push({ time: w.time, event: "water", water_ml: w.water_ml });
+  for (const m of got("mindfulness") ?? []) events.push({ time: m.start, event: "mindfulness", duration_min: m.duration_min });
+
+  const beats = new Map<string, Json>((got("heart_rate") ?? []).map((h: Json) => [h.time, h]));
+  const hours = (got("activity")?.hours ?? []).map((h: Json) => ({ ...h, avg_hr_bpm: beats.get(h.hour)?.avg, max_hr_bpm: beats.get(h.hour)?.max }));
+  return {
+    date, ...(date === today() && { so_far: true }),
+    events: events.filter((e) => e.time).sort((a, b) => a.time.localeCompare(b.time)).map((e) => ({ ...e, time: e.time.slice(11) })),
+    hours,
+    ...(Object.keys(unavailable).length && { unavailable }),
+  };
 }
 
 /** Steps, distance and calories for each hour of one day. */

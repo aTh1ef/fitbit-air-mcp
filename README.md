@@ -8,9 +8,11 @@ It uses the Google Health API, which replaced the Fitbit Web API in 2026. You si
 
 | Tool | Gives you |
 | --- | --- |
-| `get_daily_summary` | Steps, distance, calories, zone minutes, sleep, resting HR, HRV, SpO2, breathing rate, skin temperature, per day, with your own 7 and 30-day averages |
+| `get_daily_summary` | Steps, distance, calories, zone minutes, sleep, resting HR, HRV, SpO2, breathing rate, skin temperature, sleep efficiency, cardio fitness, per day, with your own 7 and 30-day averages |
 | `get_sleep` | Bedtime, wake time, stages, time to fall asleep, and when you woke in the night |
-| `get_workouts` | Exercise sessions |
+| `get_workouts` | Exercise sessions with pace, elevation, heart-rate zones and splits, when Google has them |
+| `get_day_timeline` | One day from waking up to falling asleep, in time order |
+| `get_weekly_review` | Your last 7 days next to the week before, with the weather. Also a ready-made prompt, `weekly_review` |
 | `get_workout_route` | GPS track of one workout |
 | `get_nutrition` | Food and water you logged, with daily totals |
 | `get_mindfulness` | Meditation and breathing sessions |

@@ -17,9 +17,10 @@ The GitHub repo is public: never commit secrets or health data.
 
 ## State
 - Version 1.2.1 makes the server sturdier: rate limiting with retries for reads, partial-wear days, naps kept apart, and clearer answers when a write is unsure. 
-- Version 1.3.0 adds `get_energy_balance`, `compare_periods`, `get_weather` and `lookup_food`: 13 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
+- Version 1.3.0 adds `get_energy_balance`, `compare_periods`, `get_weather` and `lookup_food`: 13 read tools and 5 write tools.
+- Version 1.4.0 adds `get_day_timeline`, `get_weekly_review` (tool and prompt), pace, elevation, zones and splits for workouts, sleep efficiency and VO2 max: 15 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
 - Tested with real data on 2026-12-31 through a local server: every tool except GPS routes and mindfulness. Not tested on Vercel until it is deployed.
-- Not tested with real data yet: out-of-bed times, GPS routes, mindfulness (no sessions recorded yet), ChatGPT.
+- Not tested with real data yet: out-of-bed times, GPS routes, mindfulness, elevation, splits, VO2 max and naps (nothing recorded yet), ChatGPT.
 - If the Google app is in Testing status, the login ends every 7 days. Publishing it to "In production" avoids that.
 
 ## Rules for writes
@@ -49,4 +50,4 @@ The GitHub repo is public: never commit secrets or health data.
 
 ## Other ideas
 The owner does not want USDA. Do not use the Strava API.
-Later: move to MCP SDK v2 (v1 gets fixes until at least late January 2027), structured output, last sync time and battery (`pairedDevices`), VO2 max, pace and elevation for workouts, log weight, one-day timeline, saved regular meals (needs a small database), weekly review prompt.
+Later: move to MCP SDK v2 (v1 gets fixes until at least late January 2027), structured output, last sync time and battery (`pairedDevices`), log weight, saved regular meals (can come from the food log), how two metrics move together, a recovery estimate from the user's own HRV, resting heart rate and sleep, CSV export, hiding the start and end of GPS routes.

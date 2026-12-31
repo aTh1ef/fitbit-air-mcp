@@ -15,6 +15,8 @@ const range = {
 /** Sleep times fill the chat quickly, so they are only given for short ranges. */
 const DETAIL_DAYS = 14;
 
+const REVIEW = "Write it short: what went well, what changed from the week before, anything unusual, and one small thing to try next week. Start by saying how complete the data is (coverage), and do not call a change real when it is marked rough. Mention heat or bad air only if it may explain something. Describe, do not diagnose: suggest a doctor only for something that looks worrying and lasts.";
+
 function resolve(a: { start_date?: string; end_date?: string }, maxDays: number) {
   const end = a.end_date ?? health.today();
   const start = a.start_date ?? health.addDays(end, -6);
@@ -34,10 +36,10 @@ async function reply(work: () => Promise<Record<string, unknown>>) {
 
 function build(token: string): McpServer {
   const server = new McpServer(
-    { name: "fitbit-air", version: "1.3.0" },
+    { name: "fitbit-air", version: "1.4.0" },
     {
       instructions:
-        "The user's own Fitbit data. Fitbit readings are read-only; food and water can also be logged. When the user sends a photo of food or a drink, or says what they had, use log_food or log_water as described there. Start with get_daily_summary for trends, compare_periods for before and after, and get_energy_balance for eaten vs burned. lookup_food and get_weather use public sources, not the user's data. A missing value means nothing was recorded, not zero. Data is as fresh as the last sync from the phone app.",
+        "The user's own Fitbit data. Fitbit readings are read-only; food and water can also be logged. When the user sends a photo of food or a drink, or says what they had, use log_food or log_water as described there. Start with get_daily_summary for trends, compare_periods for before and after, get_energy_balance for eaten vs burned, get_day_timeline for one day, and get_weekly_review for a week. lookup_food and get_weather use public sources, not the user's data. A missing value means nothing was recorded, not zero. Data is as fresh as the last sync from the phone app.",
     },
   );
   const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
@@ -45,7 +47,7 @@ function build(token: string): McpServer {
   server.registerTool("get_daily_summary", {
     title: "Daily summary",
     description: [
-      "One row per day: steps, distance, calories burned, active zone minutes, night sleep and naps, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out.",
+      "One row per day: steps, distance, calories burned, active zone minutes, night sleep, sleep efficiency and naps, cardio fitness (VO2 max), resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out.",
       "so_far marks today, whose totals are still growing: never compare it with the baseline or put it in averages.",
       "wear_hours is how many hours the band had a heart-rate reading. partial_wear marks days under 20 hours: steps, distance and active zone minutes are too low, and calories may be partly Google's estimate of resting burn, so say so instead of calling the day inactive.",
       "baseline holds the user's own average over the 7 and 30 days before baseline.before, which is the last complete day: compare that day with it to spot anything unusual. Partial-wear days are left out of the activity averages. days_7d and days_30d say how many days had data, so call a baseline from only a few days rough. Up to 90 days.",
@@ -58,7 +60,7 @@ function build(token: string): McpServer {
     description: [
       "Each sleep and nap with bedtime, wake time, minutes in each stage and minutes taken to fall asleep. Dated by the day you woke up. Up to 90 days.",
       `For up to ${DETAIL_DAYS} days it also lists awakenings with their times. short marks brief ones, which can overlap a sleep stage and may not be part of minutes_awake, so do not add them up. No awakenings field means the times are missing, not that the user slept through.`,
-      "The tracker goes by movement and heart rate: lying still awake can count as sleep. The app's sleep score is not available here.",
+      "The tracker goes by movement and heart rate: lying still awake can count as sleep, and efficiency_pct runs high because the night starts when the tracker thinks the user fell asleep: compare it with their own nights, not with outside norms. The app's sleep score is not available here.",
     ].join(" "),
     inputSchema: {
       ...range,
@@ -73,9 +75,17 @@ function build(token: string): McpServer {
 
   server.registerTool("get_workouts", {
     title: "Workouts",
-    description: "Each exercise session with id, duration, distance, calories and average heart rate. Up to 90 days.",
-    inputSchema: range, annotations: readOnly,
-  }, (a) => reply(async () => { const { start, end } = resolve(a, 90); return { workouts: await health.workouts(token, start, end) }; }));
+    description: `Each exercise session with id, duration, distance, pace, speed, elevation gain, calories, average heart rate and minutes in each heart-rate zone. A missing field was not recorded, which is common on short or indoor walks. Up to 90 days, or ${DETAIL_DAYS} with splits.`,
+    inputSchema: { ...range, splits: z.boolean().default(false).describe(`Also give each split, usually 1 km, with its pace and heart rate. Up to ${DETAIL_DAYS} days.`) },
+    annotations: readOnly,
+  }, (a) => reply(async () => { const { start, end } = resolve(a, a.splits ? DETAIL_DAYS : 90); return { workouts: await health.workouts(token, start, end, a.splits) }; }));
+
+  server.registerTool("get_day_timeline", {
+    title: "One day, start to end",
+    description: "Everything recorded on one day in time order: waking up, workouts, meals, water, mindfulness and falling asleep, plus steps, calories burned and heart rate for each hour. Use it to walk through a day, or to see what came before a bad night or a high heart rate. Two things close together do not show that one caused the other. Meals appear at the time the user logged, which can be a guess.",
+    inputSchema: { date: date.optional().describe("YYYY-MM-DD. Default: today.") },
+    annotations: readOnly,
+  }, (a) => reply(() => health.timeline(token, a.date ?? health.today())));
 
   server.registerTool("get_heart_rate", {
     title: "Heart rate through the day",
@@ -155,7 +165,7 @@ function build(token: string): McpServer {
     return health.comparePeriods(token, first, second);
   }));
 
-  // These ask public services, and send them nothing about the user.
+  // These also ask public services, and send them nothing about the user.
   const open = { ...readOnly, openWorldHint: true };
   server.registerTool("get_weather", {
     title: "Weather and air quality",
@@ -167,6 +177,34 @@ function build(token: string): McpServer {
     },
     annotations: open,
   }, (a) => reply(() => outside.weather({ place: a.place, start: a.start_date, end: a.end_date })));
+
+  server.registerTool("get_weekly_review", {
+    title: "Weekly review",
+    description: [
+      "Everything for a review of one week: each day, averages next to the week before, days that stand out, workouts, eaten vs burned, and the week's weather. Use it when the user asks how their week was, or for a weekly review.",
+      REVIEW,
+    ].join(" "),
+    inputSchema: {
+      end_date: date.optional().describe("Last day of the week, YYYY-MM-DD. Default: yesterday, so that every day is complete."),
+      place: z.string().trim().min(2).max(80).optional().describe("City for the weather. Default: Dubai."),
+    },
+    annotations: open,
+  }, (a) => reply(async () => {
+    const yesterday = health.addDays(health.today(), -1);
+    const end = a.end_date ?? yesterday;
+    if (end > yesterday) throw new Error("That week is not over yet. Leave out end_date for the last 7 complete days.");
+    const start = health.addDays(end, -6);
+    const [week, sky] = await Promise.all([
+      health.weekInReview(token, end),
+      outside.weather({ place: a.place, start, end }).catch((e) => ({ error: e instanceof Error ? e.message : "unknown error" })),
+    ]);
+    return { ...week, weather: "error" in sky ? { unavailable: sky.error } : { place: sky.place, days: sky.days, source: sky.source } };
+  }));
+
+  server.registerPrompt("weekly_review", {
+    title: "Weekly review",
+    description: "How your last 7 days went, next to the week before.",
+  }, () => ({ messages: [{ role: "user", content: { type: "text", text: `Do my weekly review. Call get_weekly_review first. ${REVIEW}` } }] }));
 
   server.registerTool("lookup_food", {
     title: "Look up a food",
