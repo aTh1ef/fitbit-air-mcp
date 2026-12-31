@@ -14,8 +14,8 @@ The GitHub repo is public: never commit secrets or health data.
 - Env vars are in `.env.example`; real values live only in Vercel
 
 ## State
-- Version 1.1.0 is on the `fixes` branch: 9 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
-- Not tested with real data yet: food and water logging, GPS routes, mindfulness, ChatGPT.
+- Version 1.2.0 adds awakening times, sleep stage times (`detail`) and personal baselines. 9 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
+- Not tested with real data yet: awakening times, out-of-bed times, GPS routes, mindfulness, ChatGPT.
 - If the Google app is in Testing status, the login ends every 7 days. Publishing it to "In production" avoids that.
 
 ## Rules for writes
@@ -28,8 +28,9 @@ The GitHub repo is public: never commit secrets or health data.
 
 ## Google API quirks
 - Sleep and workouts come without civil times: use the UTC offset.
+- `shortAwakenings` are separate from the AWAKE stages and can overlap other stages. `outOfBedSegments` is named in the docs without a shape. There is no documented sleep score field.
 - Skin temperature baseline is the string "NaN" for the first nights.
 - Steps and distance have 1440 readings a day, mostly zeros.
 
 ## Other ideas
-Compare two periods, personal baselines, pace and elevation for GPS routes, log weight and workouts, saved regular meals (needs a small database), calories eaten vs burned, weekly review prompt.
+Compare two periods, one-day timeline of everything, last sync time, pace and elevation for GPS routes, log weight and workouts, saved regular meals (needs a small database), calories eaten vs burned, weekly review prompt.

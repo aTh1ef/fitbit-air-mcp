@@ -11,6 +11,9 @@ const range = {
   end_date: date.optional().describe("Last day, inclusive, YYYY-MM-DD. Default: today."),
 };
 
+/** Sleep times fill the chat quickly, so they are only given for short ranges. */
+const DETAIL_DAYS = 14;
+
 function resolve(a: { start_date?: string; end_date?: string }, maxDays: number) {
   const end = a.end_date ?? health.today();
   const start = a.start_date ?? health.addDays(end, -6);
@@ -30,7 +33,7 @@ async function reply(work: () => Promise<Record<string, unknown>>) {
 
 function build(token: string): McpServer {
   const server = new McpServer(
-    { name: "fitbit-air", version: "1.1.0" },
+    { name: "fitbit-air", version: "1.2.0" },
     {
       instructions:
         "The user's own Fitbit data. Fitbit readings are read-only; food and water can also be logged. When the user sends a photo of food or a drink, or says what they had, use log_food or log_water as described there. Start with get_daily_summary for trends. A missing value means nothing was recorded, not zero. Data is as fresh as the last sync from the phone app.",
@@ -40,15 +43,27 @@ function build(token: string): McpServer {
 
   server.registerTool("get_daily_summary", {
     title: "Daily summary",
-    description: "One row per day: steps, distance, calories, active zone minutes, sleep, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out. so_far marks today, whose totals are still growing, so leave it out of averages. Up to 90 days.",
+    description: "One row per day: steps, distance, calories, active zone minutes, sleep, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out. so_far marks today, whose totals are still growing, so leave it out of averages. baseline holds the user's own average for each metric over the 7 and 30 days before end_date: compare the last day with it to spot anything unusual. days_7d and days_30d say how many days had data, so call a baseline from only a few days rough. Up to 90 days.",
     inputSchema: range, annotations: readOnly,
   }, (a) => reply(async () => { const { start, end } = resolve(a, 90); return health.dailySummary(token, start, end); }));
 
   server.registerTool("get_sleep", {
     title: "Sleep",
-    description: "Each sleep and nap with bedtime, wake time and minutes in each stage. Dated by the day you woke up. Up to 90 days.",
-    inputSchema: range, annotations: readOnly,
-  }, (a) => reply(async () => { const { start, end } = resolve(a, 90); return { sleep: await health.sleep(token, start, end) }; }));
+    description: [
+      "Each sleep and nap with bedtime, wake time, minutes in each stage and minutes taken to fall asleep. Dated by the day you woke up. Up to 90 days.",
+      `For up to ${DETAIL_DAYS} days it also lists awakenings with their times. short marks brief ones, which can overlap a sleep stage and may not be part of minutes_awake, so do not add them up. No awakenings field means the times are missing, not that the user slept through.`,
+      "The tracker goes by movement and heart rate: lying still awake can count as sleep. The app's sleep score is not available here.",
+    ].join(" "),
+    inputSchema: {
+      ...range,
+      detail: z.boolean().default(false).describe(`Also list every sleep stage with its start and end. Up to ${DETAIL_DAYS} days.`),
+    },
+    annotations: readOnly,
+  }, (a) => reply(async () => {
+    const { start, end } = resolve(a, a.detail ? DETAIL_DAYS : 90);
+    const times = a.detail ? "all" : health.daysBetween(start, end) < DETAIL_DAYS ? "awake" : "none";
+    return { sleep: await health.sleep(token, start, end, times) };
+  }));
 
   server.registerTool("get_workouts", {
     title: "Workouts",

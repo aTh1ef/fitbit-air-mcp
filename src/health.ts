@@ -112,7 +112,23 @@ async function dailyTotals(token: string, type: string, start: string, end: stri
   return out;
 }
 
-export async function dailySummary(token: string, start: string, end: string) {
+/** The user's own normal: averages over the 7 and 30 days before a date, with how many days had data. */
+function baseline(days: Record<string, Json>, before: string) {
+  const out: Record<string, Json> = {};
+  for (const n of [7, 30]) {
+    const window = Array.from({ length: n }, (_, i) => days[addDays(before, -1 - i)] ?? {});
+    for (const key of new Set(window.flatMap(Object.keys))) {
+      const values = window.map((d) => d[key]).filter((v) => typeof v === "number");
+      if (values.length)
+        Object.assign((out[key] ??= {}), { [`avg_${n}d`]: num(values.reduce((a, b) => a + b, 0) / values.length), [`days_${n}d`]: values.length });
+    }
+  }
+  return { before, metrics: out };
+}
+
+export async function dailySummary(token: string, firstDay: string, end: string) {
+  // Read far enough back for the baseline, even when fewer days were asked for.
+  const start = addDays(end, -30) < firstDay ? addDays(end, -30) : firstDay;
   const days: Record<string, Json> = {};
   for (let d = start; d <= end; d = addDays(d, 1)) days[d] = { date: d };
   const unavailable: Record<string, string> = {};
@@ -155,10 +171,10 @@ export async function dailySummary(token: string, start: string, end: string) {
     if (r.status === "rejected") unavailable[names[i]] = String(r.reason?.message ?? r.reason);
   });
   if (Object.keys(unavailable).length === names.length) throw new Error(Object.values(unavailable)[0]);
-  const all = Object.values(days);
+  const all = Object.values(days).filter((d) => d.date >= firstDay);
   const recorded = all.filter((d) => Object.keys(d).length > 1);
   if (days[today()] && Object.keys(days[today()]).length > 1) days[today()].so_far = true;
-  return { days: recorded, days_without_data: all.length - recorded.length, ...(Object.keys(unavailable).length && { unavailable }) };
+  return { days: recorded, days_without_data: all.length - recorded.length, baseline: baseline(days, end), ...(Object.keys(unavailable).length && { unavailable }) };
 }
 
 const clock = (c?: Json) =>
@@ -174,7 +190,23 @@ function local(interval: Json, edge: "start" | "end"): string {
   return new Intl.DateTimeFormat("sv-SE", { timeZone: TZ(), dateStyle: "short", timeStyle: "short" }).format(t);
 }
 
-export async function sleep(token: string, start: string, end: string) {
+const span = (x: Json) => ({
+  from: local(x, "start"),
+  to: local(x, "end"),
+  minutes: num((Date.parse(x.endTime) - Date.parse(x.startTime)) / 60_000),
+});
+
+/** When the user was awake in the night. Undefined if Google sent no stage times, which is not the same as none. */
+function awakenings(s: Json) {
+  if (!s.stages && !s.shortAwakenings) return undefined;
+  return [
+    ...(s.stages ?? []).filter((x: Json) => x.type === "AWAKE").map(span),
+    ...(s.shortAwakenings ?? []).map((x: Json) => ({ ...span(x), short: true })),
+  ].sort((a, b) => a.from.localeCompare(b.from));
+}
+
+/** Times are "none" for only the totals, "awake" to add awakenings, and "all" to add every stage too. */
+export async function sleep(token: string, start: string, end: string, times: "none" | "awake" | "all" = "none") {
   const { points: list } = await points(token, "sleep", start, end);
   return list.map((s) => ({
     date: local(s.interval, "end").slice(0, 10),
@@ -183,7 +215,15 @@ export async function sleep(token: string, start: string, end: string) {
     nap: s.metadata?.nap ?? false,
     minutes_asleep: num(s.summary?.minutesAsleep),
     minutes_awake: num(s.summary?.minutesAwake),
+    minutes_to_fall_asleep: num(s.summary?.minutesToFallAsleep),
+    minutes_after_wake_up: num(s.summary?.minutesAfterWakeUp),
     stage_minutes: Object.fromEntries((s.summary?.stagesSummary ?? []).map((x: Json) => [String(x.type).toLowerCase(), num(x.minutes)])),
+    ...(times !== "none" && {
+      awakenings: awakenings(s),
+      // Google names this field but does not document its shape, so skip anything without times.
+      out_of_bed: s.outOfBedSegments?.filter((x: Json) => x.startTime && x.endTime).map(span),
+    }),
+    ...(times === "all" && { stages: s.stages?.map((x: Json) => ({ stage: String(x.type).toLowerCase(), ...span(x) })) }),
   }));
 }
 

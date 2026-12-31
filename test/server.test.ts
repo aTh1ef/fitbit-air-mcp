@@ -15,8 +15,10 @@ const BASE = "https://fit.example.com";
 const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
 let email: string, refreshFails: boolean, calls: { url: URL; body: any }[];
 let store: Map<string, any>, failOn: (method: string, path: string, body: any) => Response | void;
-beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; delete process.env.READ_ONLY; });
+beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; sleepTimes = true; delete process.env.READ_ONLY; });
 
+let sleepTimes = true;
+const stage = (type: string, from: string, to: string) => ({ type, startTime: `2026-12-26T${from}:00Z`, startUtcOffset: "14400s", endTime: `2026-12-26T${to}:00Z`, endUtcOffset: "14400s" });
 const D = (day: number) => ({ year: 2026, month: 12, day });
 const at = (day: number, hours: number, minutes = 0) => ({ date: D(day), time: { hours, minutes } });
 
@@ -77,7 +79,11 @@ globalThis.fetch = (async (input: any, init?: any) => {
   if (type === "daily-resting-heart-rate") return Response.json({ dataPoints: [{ dailyRestingHeartRate: { date: D(27), beatsPerMinute: "58" } }] });
   if (type === "daily-oxygen-saturation") return Response.json({ error: { message: "no scope" } }, { status: 403 });
   if (type === "daily-sleep-temperature-derivations") return Response.json({ dataPoints: [{ dailySleepTemperatureDerivations: { date: D(27), nightlyTemperatureCelsius: 34, baselineTemperatureCelsius: "NaN" } }] });
-  if (type === "sleep") return Response.json({ dataPoints: [{ sleep: { interval: { startTime: "2026-12-26T18:10:00Z", startUtcOffset: "14400s", endTime: "2026-12-26T22:30:00Z", endUtcOffset: "14400s" }, summary: { minutesAsleep: "400", minutesAwake: "45", stagesSummary: [{ type: "DEEP", minutes: "80" }] } } }] });
+  if (type === "sleep") return Response.json({ dataPoints: [{ sleep: { interval: { startTime: "2026-12-26T18:10:00Z", startUtcOffset: "14400s", endTime: "2026-12-26T22:30:00Z", endUtcOffset: "14400s" }, summary: { minutesAsleep: "400", minutesAwake: "45", minutesToFallAsleep: "12", stagesSummary: [{ type: "DEEP", minutes: "80" }] },
+    ...(sleepTimes && {
+      stages: [stage("DEEP", "18:10", "20:00"), stage("AWAKE", "20:00", "20:04"), stage("REM", "20:04", "22:30")],
+      shortAwakenings: [stage("AWAKE", "19:00", "19:01")], outOfBedSegments: [stage("X", "20:01", "20:03"), {}],
+    }) } }] });
   assert.equal(url.pathname.startsWith("/v4beta/"), type === "mindfulness-session");
   if (type === "nutrition-log") return Response.json({ dataPoints: ["300", "250.5"].map((kcal) => ({ nutritionLog: { interval: { civilStartTime: at(27, 13) }, mealType: "LUNCH", foodDisplayName: "Rice", energy: { kcal: Number(kcal) }, totalCarbohydrate: { grams: 40 }, nutrients: [{ nutrient: "PROTEIN", quantity: { grams: 6 } }] } })) });
   if (type === "hydration-log") return Response.json({ dataPoints: [{ hydrationLog: { interval: { civilStartTime: at(27, 9) }, amountConsumed: { milliliters: 500 } } }] });
@@ -164,8 +170,8 @@ test("a real MCP client can use every tool", async () => {
   assert.deepEqual(s.days.at(-1), { date: "2026-12-27", steps: 8123, distance_km: 6.2, calories_kcal: 2210.4, active_zone_minutes: 15, resting_hr_bpm: 58, minutes_asleep: 400 });
   assert.match(s.unavailable.spo2, /403/);
   const cal = calls.filter((c) => c.url.pathname.includes("total-calories"));
-  assert.deepEqual(cal.map((c) => [c.body.range.start.date.day, c.body.range.end.date.day]), [[8, 22], [22, 28]]);
-  assert.ok(calls.some((c) => c.url.searchParams.get("filter") === 'daily_resting_heart_rate.date >= "2026-12-08" AND daily_resting_heart_rate.date < "2026-12-28"'));
+  assert.deepEqual(cal.map((c) => [c.body.range.start.date.day, c.body.range.end.date.day]), [[27, 11], [11, 25], [25, 28]]);
+  assert.ok(calls.some((c) => c.url.searchParams.get("filter") === 'daily_resting_heart_rate.date >= "2026-11-27" AND daily_resting_heart_rate.date < "2026-12-28"'));
 
   assert.equal((await run("get_sleep", days)).data.sleep[0].fell_asleep, "2026-12-26 22:10");
   const w = (await run("get_workouts", days)).data.workouts[0];
@@ -290,6 +296,38 @@ test("a full day of steps fits, and hours are local", async () => {
   const h = (await run("get_hourly_activity", { date: "2026-12-27" })).data;
   assert.deepEqual(h.hours, [{ hour: "08:00", steps: 100, calories_kcal: 80.5 }, { hour: "09:00", steps: 900, calories_kcal: 120 }]);
   assert.match(h.unavailable.distance, /503/);
+});
+
+test("sleep gives the times of awakenings, and says when they are missing", async () => {
+  const { run } = await connect();
+  const night = { start_date: "2026-12-27", end_date: "2026-12-27" };
+  const s = (await run("get_sleep", night)).data.sleep[0];
+  assert.deepEqual(s.awakenings, [
+    { from: "2026-12-26 23:00", to: "2026-12-26 23:01", minutes: 1, short: true },
+    { from: "2026-12-27 00:00", to: "2026-12-27 00:04", minutes: 4 },
+  ]);
+  assert.deepEqual(s.out_of_bed, [{ from: "2026-12-27 00:01", to: "2026-12-27 00:03", minutes: 2 }]);
+  assert.equal(s.minutes_to_fall_asleep, 12);
+  assert.equal(s.stages, undefined);
+  const d = (await run("get_sleep", { ...night, detail: true })).data.sleep[0];
+  assert.deepEqual(d.stages.map((x: any) => [x.stage, x.minutes]), [["deep", 110], ["awake", 4], ["rem", 146]]);
+  const long = { start_date: "2026-12-01", end_date: "2026-12-27" };
+  assert.equal("awakenings" in (await run("get_sleep", long)).data.sleep[0], false);
+  assert.match((await run("get_sleep", { ...long, detail: true })).text, /at most 14 days/);
+  sleepTimes = false;
+  assert.equal("awakenings" in (await run("get_sleep", night)).data.sleep[0], false);
+});
+
+test("the baseline covers the days before the last one", async () => {
+  const { run } = await connect();
+  // The only data is on the 27th, so it counts from the 28th on, and never towards its own baseline.
+  const own = (await run("get_daily_summary", { start_date: "2026-12-27", end_date: "2026-12-27" })).data;
+  assert.deepEqual(own.baseline, { before: "2026-12-27", metrics: {} });
+  const next = (await run("get_daily_summary", { start_date: "2026-12-28", end_date: "2026-12-28" })).data;
+  assert.deepEqual(next.days, []);
+  assert.deepEqual(next.baseline.metrics.resting_hr_bpm, { avg_7d: 58, days_7d: 1, avg_30d: 58, days_30d: 1 });
+  const later = (await run("get_daily_summary", { start_date: "2027-01-10", end_date: "2027-01-10" })).data;
+  assert.deepEqual(later.baseline.metrics.steps, { avg_30d: 8123, days_30d: 1 });
 });
 
 test("local midnight handles daylight saving", () => {
