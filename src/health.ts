@@ -80,7 +80,7 @@ const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const budget = new AsyncLocalStorage<number>();
 /** Runs one tool call with a time budget. */
 export const withBudget = <T>(work: () => Promise<T>) => budget.run(performance.now() + limits.total, work);
-const timeLeft = () => (budget.getStore() ?? Infinity) - performance.now();
+export const timeLeft = () => (budget.getStore() ?? Infinity) - performance.now();
 
 /** Out of time before the request was sent, so Google never saw it. */
 class NotSent extends Error {
@@ -233,13 +233,17 @@ function baseline(days: Record<string, Json>, before: string) {
   return { before, metrics: out };
 }
 
-export async function dailySummary(token: string, firstDay: string, lastDay: string) {
-  // "This week" can end in the future: there is nothing to read after today.
-  const end = lastDay > today() ? today() : lastDay;
-  // Compare the last complete day: today is still growing.
-  const before = end === today() ? addDays(end, -1) : end;
-  // Read far enough back for the baseline, even when fewer days were asked for.
-  const start = addDays(before, -30) < firstDay ? addDays(before, -30) : firstDay;
+/** Marks today, and days the band was worn only part of the time. */
+function markWear(d: Json, hours: Record<string, number> | void) {
+  if (d.date === today()) d.so_far = true;
+  else if (hours) {
+    d.wear_hours = hours[d.date] ?? 0;
+    if (d.wear_hours < FULL_DAY_HOURS) d.partial_wear = true;
+  }
+}
+
+/** Every daily metric from start to end, by date. A metric Google refuses is named in unavailable. */
+async function readDays(token: string, start: string, end: string) {
   const days: Record<string, Json> = {};
   for (let d = start; d <= end; d = addDays(d, 1)) days[d] = { date: d };
   const unavailable: Record<string, string> = {};
@@ -290,14 +294,21 @@ export async function dailySummary(token: string, firstDay: string, lastDay: str
   const withData = Object.values(days).filter((d) => Object.keys(d).length > 1);
   const hours = await wear;
   for (const d of withData) {
-    if (d.date === today()) d.so_far = true;
-    else if (hours) {
-      d.wear_hours = hours[d.date] ?? 0;
-      if (d.wear_hours < FULL_DAY_HOURS) d.partial_wear = true;
-      // Google leaves the day out when there were none. On a full day that means 0, not missing.
-      else if (!unavailable.active_zone_minutes) d.active_zone_minutes ??= 0;
-    }
+    markWear(d, hours);
+    // Google leaves the day out when there were none. On a full day that means 0, not missing.
+    if (d.wear_hours >= FULL_DAY_HOURS && !unavailable.active_zone_minutes) d.active_zone_minutes ??= 0;
   }
+  return { days, unavailable };
+}
+
+export async function dailySummary(token: string, firstDay: string, lastDay: string) {
+  // "This week" can end in the future: there is nothing to read after today.
+  const end = lastDay > today() ? today() : lastDay;
+  // Compare the last complete day: today is still growing.
+  const before = end === today() ? addDays(end, -1) : end;
+  // Read far enough back for the baseline, even when fewer days were asked for.
+  const start = addDays(before, -30) < firstDay ? addDays(before, -30) : firstDay;
+  const { days, unavailable } = await readDays(token, start, end);
   const all = Object.values(days).filter((d) => d.date >= firstDay);
   const recorded = all.filter((d) => Object.keys(d).length > 1);
   return { days: recorded, days_without_data: all.length - recorded.length, baseline: baseline(days, before), ...(Object.keys(unavailable).length && { unavailable }) };
@@ -399,7 +410,7 @@ const NAMES: Record<string, string> = { DIETARY_FIBER: "fiber" };
 const TOTALLED = ["calories_kcal", "carbs_g", "fat_g", "protein_g", "fiber_g", "sugar_g"];
 
 export async function nutrition(token: string, start: string, end: string) {
-  const [food, water] = await Promise.all([points(token, "nutrition-log", start, end), points(token, "hydration-log", start, end)]);
+  const [food, water] = await Promise.all([points(token, "nutrition-log", start, end, 5000), points(token, "hydration-log", start, end, 5000)]);
   const days: Record<string, Json> = {};
   const add = (at: string | undefined, key: string, value?: number) => {
     if (value === undefined || !at) return;
@@ -485,6 +496,90 @@ export async function route(token: string, id: string, maxPoints: number) {
   // With one point there is nothing to spread out (and n - 1 would be 0).
   const picked = n === 1 ? [track[0]] : Array.from({ length: n }, (_, i) => track[Math.round((i * (track.length - 1)) / (n - 1))]);
   return { recorded_points: track.length, route: picked };
+}
+
+/** Average to 2 decimals. */
+const mean = (list: number[]) => num(list.reduce((a, b) => a + b, 0) / list.length)!;
+
+/** Calories eaten and burned per day. A day with nothing logged is not a day with nothing eaten. */
+export async function energyBalance(token: string, start: string, lastDay: string) {
+  const end = lastDay > today() ? today() : lastDay;
+  if (start > end) throw new Error("That is in the future.");
+  const unavailable: Record<string, string> = {};
+  const [burned, food, hours] = await Promise.all([
+    dailyTotals(token, "total-calories", start, end),
+    nutrition(token, start, end),
+    wearHours(token, start, end).catch((e) => void (unavailable.wear_hours = reason(e))),
+  ]);
+  const days: Record<string, Json> = {};
+  for (let d = start; d <= end; d = addDays(d, 1)) days[d] = { date: d };
+  for (const r of burned) {
+    const d = r.civilStartTime?.date && days[isoDate(r.civilStartTime.date)];
+    if (d) d.burned_kcal = num(r.totalCalories?.kcalSum);
+  }
+  for (const f of food.daily_totals) {
+    const d = days[f.date];
+    if (!d || f.calories_eaten_kcal === undefined) continue;
+    Object.assign(d, { eaten_kcal: f.calories_eaten_kcal, food_entries: f.food_entries, ...(f.partial_totals?.includes("calories_eaten_kcal") && { some_entries_without_calories: true }) });
+  }
+  const all = Object.values(days).filter((d) => d.burned_kcal !== undefined || d.eaten_kcal !== undefined);
+  for (const d of all) {
+    if (d.burned_kcal !== undefined) markWear(d, hours);
+    else if (d.date === today()) d.so_far = true;
+    if (d.eaten_kcal === undefined) d.food_not_logged = true;
+    else if (d.burned_kcal !== undefined) d.eaten_minus_burned_kcal = num(d.eaten_kcal - d.burned_kcal);
+  }
+  const full = all.filter((d) => d.eaten_minus_burned_kcal !== undefined && !d.so_far && !d.partial_wear);
+  return {
+    days: all,
+    average_of_complete_days: full.length ? {
+      days: full.length, eaten_kcal: mean(full.map((d) => d.eaten_kcal)), burned_kcal: mean(full.map((d) => d.burned_kcal)),
+      eaten_minus_burned_kcal: mean(full.map((d) => d.eaten_minus_burned_kcal)),
+    } : null,
+    ...(food.truncated && { truncated: food.truncated }),
+    ...(Object.keys(unavailable).length && { unavailable }),
+  };
+}
+
+type Period = { start: string; end: string };
+/** Fewer days than this and an average says little. */
+const FEW_DAYS = 4;
+
+/** Averages of every daily metric over two periods, with the change from the first to the second. */
+export async function comparePeriods(token: string, a: Period, b: Period) {
+  const read = async ({ start, end: last }: Period) => {
+    const end = last > today() ? today() : last;
+    if (start > end) throw new Error("That is in the future.");
+    const [{ days, unavailable }, food] = await Promise.all([
+      readDays(token, start, end),
+      nutrition(token, start, end).catch(reason),
+    ]);
+    if (typeof food === "string") unavailable.nutrition = food;
+    else for (const f of food.daily_totals) if (days[f.date]) Object.assign(days[f.date], { calories_eaten_kcal: f.calories_eaten_kcal, protein_eaten_g: f.protein_g, water_ml: f.water_ml });
+    // Today is still growing, so it would pull its period down.
+    const whole = Object.values(days).filter((d) => d.date !== today());
+    const averages: Record<string, { avg: number; days: number }> = {};
+    for (const key of new Set(whole.flatMap(Object.keys))) {
+      if (key === "wear_hours") continue;
+      const list = whole.filter((d) => !(d.partial_wear && WEAR_TOTALS.includes(key))).map((d) => d[key]).filter((v) => typeof v === "number");
+      if (list.length) averages[key] = { avg: mean(list), days: list.length };
+    }
+    return { averages, unavailable, info: { start, end, partial_wear_days: whole.filter((d) => d.partial_wear).length, ...(end === today() && { today_left_out: true }) } };
+  };
+  const [first, second] = await Promise.all([read(a), read(b)]);
+  const metrics: Record<string, Json> = {};
+  for (const key of new Set([...Object.keys(first.averages), ...Object.keys(second.averages)])) {
+    const x = first.averages[key], y = second.averages[key];
+    const change = x && y && num(y.avg - x.avg);
+    metrics[key] = {
+      first: x?.avg, first_days: x?.days ?? 0, second: y?.avg, second_days: y?.days ?? 0, change,
+      // A percentage of a temperature difference means nothing.
+      ...(change !== undefined && x.avg > 0 && !key.startsWith("skin_temp") && { change_pct: Math.round((change / x.avg) * 1000) / 10 }),
+      ...(Math.min(x?.days ?? 0, y?.days ?? 0) < FEW_DAYS && { rough: true }),
+    };
+  }
+  const unavailable = { ...first.unavailable, ...second.unavailable };
+  return { first: first.info, second: second.info, metrics, ...(Object.keys(unavailable).length && { unavailable }) };
 }
 
 /** Steps, distance and calories for each hour of one day. */

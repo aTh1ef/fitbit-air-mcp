@@ -17,6 +17,10 @@ It uses the Google Health API, which replaced the Fitbit Web API in 2026. You si
 | `get_heart_rate` | Heart rate through one day |
 | `get_hourly_activity` | Steps, distance and calories per hour |
 | `get_raw_data` | Raw readings of one type |
+| `get_energy_balance` | Calories eaten and burned per day, and the difference |
+| `compare_periods` | Your averages in two periods, with the change |
+| `get_weather` | Weather and air quality for any city, default Dubai |
+| `lookup_food` | Calories and nutrients by barcode or food name |
 | `log_food`, `log_water` | Save a meal or a drink. Send a photo and your chat app estimates the calories |
 | `edit_food_log`, `edit_water_log`, `delete_log` | Correct or undo entries logged here |
 
@@ -59,6 +63,7 @@ Then ask something like "How did I sleep this week compared with my resting hear
 
 - Calories from a photo are estimates. Large portions and hidden oil are easy to get wrong.
 - Only entries this server created can be changed or deleted. To turn logging off, set `READ_ONLY=true` in Vercel, redeploy and reconnect.
+- Weather comes from [Open-Meteo](https://open-meteo.com) (CC BY 4.0, non-commercial use) and food facts from [Open Food Facts](https://openfoodfacts.org) (ODbL). Neither needs a key. They receive only a place and dates, a food name or a barcode, never your health data.
 - Data is as fresh as the last sync from the Google Health app on your phone.
 - To log every client out, change `AUTH_SECRET`. You can also remove access in your Google account.
 - Clients other than Claude, ChatGPT and localhost need their redirect address in `EXTRA_REDIRECT_URIS` (comma-separated).

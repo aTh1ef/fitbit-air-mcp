@@ -15,8 +15,9 @@ const BASE = "https://fit.example.com";
 const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
 let email: string, refreshFails: boolean, calls: { url: URL; body: any }[];
 let store: Map<string, any>, failOn: (method: string, path: string, body: any, signal: AbortSignal) => Response | void | Promise<Response | void>;
-beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; sleepTimes = true; wornHours = 22; nap = false; brokenFood = false; delete process.env.READ_ONLY; Object.assign(limits, { total: 50_000, attempt: 20_000, write: 3_000, perSecond: 1000 }); });
+beforeEach(() => { asked = []; email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; sleepTimes = true; wornHours = 22; nap = false; brokenFood = false; delete process.env.READ_ONLY; Object.assign(limits, { total: 50_000, attempt: 20_000, write: 3_000, perSecond: 1000 }); });
 
+let asked: URL[] = [], outside: (url: URL) => Response = () => new Response("<html>busy</html>", { status: 503 });
 let sleepTimes = true, wornHours = 22, nap = false, brokenFood = false;
 const stage = (type: string, from: string, to: string) => ({ type, startTime: `2026-12-26T${from}:00Z`, startUtcOffset: "14400s", endTime: `2026-12-26T${to}:00Z`, endUtcOffset: "14400s" });
 const D = (day: number) => ({ year: 2026, month: 12, day });
@@ -34,6 +35,12 @@ globalThis.fetch = (async (input: any, init?: any) => {
         : Response.json({ access_token: "g-access", expires_in: 3600 });
     assert.equal(p.get("redirect_uri"), `${BASE}/callback`);
     return Response.json({ refresh_token: "g-refresh", id_token: new UnsecuredJWT({ email, email_verified: true }).encode() });
+  }
+  if (/open-meteo\.com$|openfoodfacts\.org$/.test(url.hostname)) {
+    // Public services must learn nothing about the user.
+    assert.equal(req.headers.get("authorization"), null);
+    asked.push(url);
+    return outside(url);
   }
   assert.equal(url.origin, "https://health.googleapis.com");
   assert.equal(req.headers.get("authorization"), "Bearer g-access");
@@ -171,7 +178,7 @@ test("a real MCP client can use every tool", async () => {
   const { tokens } = await login();
   const client = new Client({ name: "test", version: "1" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), { requestInit: { headers: { authorization: `Bearer ${tokens.access_token}` } } }));
-  assert.equal((await client.listTools()).tools.length, 14);
+  assert.equal((await client.listTools()).tools.length, 18);
   const run = async (name: string, args = {}) => {
     const r: any = await client.callTool({ name, arguments: args });
     return { error: r.isError, text: r.content[0].text, get data() { return JSON.parse(r.content[0].text); } };
@@ -326,7 +333,7 @@ test("busy reads are asked again, writes never are", async () => {
 test("READ_ONLY removes writing", async () => {
   process.env.READ_ONLY = "true";
   const { client, run } = await connect();
-  assert.equal((await client.listTools()).tools.length, 9);
+  assert.equal((await client.listTools()).tools.length, 13);
   assert.equal((await run("log_water", { water_ml: 250 })).error, true);
   assert.equal(calls.length, 0);
 });
@@ -529,4 +536,110 @@ test("requests keep to Google's rate", async () => {
   // The first 10 may go at once, the rest at 10 a second.
   assert.ok(calls.length > 12);
   assert.ok(performance.now() - t0 >= ((calls.length - 11) / 10) * 1000);
+});
+
+test("eaten and burned are compared only on full days with food logged", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-29T08:00:00Z") });
+  const { run } = await connect();
+  const b = (await run("get_energy_balance", { start_date: "2026-12-26", end_date: "2026-12-31" })).data;
+  assert.deepEqual(b.days, [{ date: "2026-12-27", burned_kcal: 2210.4, eaten_kcal: 550.5, food_entries: 2, wear_hours: 22, eaten_minus_burned_kcal: -1659.9 }]);
+  assert.deepEqual(b.average_of_complete_days, { days: 1, eaten_kcal: 550.5, burned_kcal: 2210.4, eaten_minus_burned_kcal: -1659.9 });
+  wornHours = 10;
+  const short = (await run("get_energy_balance", day27)).data;
+  assert.equal(short.days[0].partial_wear, true);
+  assert.equal(short.average_of_complete_days, null);
+  wornHours = 22;
+  failOn = (_m, p) => { if (p.includes("nutrition-log")) return Response.json({}); };
+  const empty = (await run("get_energy_balance", day27)).data;
+  assert.deepEqual([empty.days[0].food_not_logged, empty.days[0].eaten_kcal, empty.average_of_complete_days], [true, undefined, null]);
+});
+
+test("two periods are compared by their averages", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-29T08:00:00Z") });
+  const { run } = await connect();
+  // Steps: 1000, 2000, 3000 on 24-26 Dec, 5000 on the 27th, 6000 on the 28th, and 50 so far today.
+  const steps: Record<number, number> = { 24: 1000, 25: 2000, 26: 3000, 27: 5000, 28: 6000, 29: 50 };
+  failOn = (_m, p, b) => {
+    if (p.endsWith("/steps/dataPoints:dailyRollUp"))
+      return Response.json({ rollupDataPoints: Object.entries(steps).filter(([d]) => +d >= b.range.start.date.day && +d < b.range.end.date.day).map(([d, n]) => ({ civilStartTime: { date: D(+d) }, steps: { countSum: String(n) } })) });
+    // Worn all day, every day.
+    if (p.endsWith("/heart-rate/dataPoints:rollUp")) return Response.json({ rollupDataPoints: Array.from({ length: (Date.parse(b.range.endTime) - Date.parse(b.range.startTime)) / 36e5 }, (_, h) => ({ startTime: new Date(Date.parse(b.range.startTime) + h * 36e5).toISOString(), heartRate: {} })) });
+  };
+  const c = (await run("compare_periods", { first: { start_date: "2026-12-24", end_date: "2026-12-26" }, second: { start_date: "2026-12-27", end_date: "2026-12-29" } })).data;
+  assert.deepEqual(c.metrics.steps, { first: 2000, first_days: 3, second: 5500, second_days: 2, change: 3500, change_pct: 175, rough: true });
+  assert.equal(c.second.today_left_out, true);
+  assert.deepEqual([c.metrics.calories_eaten_kcal.first, c.metrics.calories_eaten_kcal.second], [undefined, 550.5]);
+  assert.match((await run("compare_periods", { first: day27, second: day27 })).text, /overlap/);
+});
+
+const daily = (time: string[], more: object = {}) => Response.json({ daily: { time, weather_code: time.map(() => 0), temperature_2m_max: time.map(() => 31.26), precipitation_sum: time.map(() => 0), ...more } });
+
+test("weather gives each day its own air quality, and survives losing it", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-27T08:00:00Z") });
+  const { run } = await connect();
+  outside = (u) => u.hostname.startsWith("air") ? Response.json({ hourly: { time: ["2026-12-27T00:00", "2026-12-27T01:00", "2026-12-28T00:00"], us_aqi: [100, 120, 60], pm2_5: [40, 50, null], dust: [10, 20, 30] } })
+    : daily(["2026-12-27", "2026-12-28"], { precipitation_sum: [0, 7.4] });
+  const w = (await run("get_weather")).data;
+  assert.equal(w.place, "Dubai, United Arab Emirates");
+  assert.deepEqual(w.days[0], { date: "2026-12-27", sky: "clear", high_c: 31.3, rain_mm: 0, air: { us_aqi_max: 120, pm2_5_avg: 45, dust_avg: 15 } });
+  assert.deepEqual([w.days[1].sky, w.days[1].forecast, w.days[1].air], ["rain", true, { us_aqi_max: 60, dust_avg: 30 }]);
+  assert.match(w.source, /Open-Meteo/);
+  // Air quality reaches 4 days ahead, weather 15.
+  await run("get_weather", { start_date: "2026-12-29", end_date: "2027-01-05" });
+  assert.deepEqual(asked.filter((u) => u.searchParams.get("start_date") === "2026-12-29").map((u) => u.searchParams.get("end_date")).sort(), ["2026-12-31", "2027-01-05"]);
+  assert.match((await run("get_weather", { start_date: "2026-01-01", end_date: "2026-01-02" })).text, /90 days back/);
+  outside = (u) => u.hostname.startsWith("air") ? new Response("<html>busy</html>", { status: 503 }) : daily(["2026-12-27"]);
+  const without = (await run("get_weather")).data;
+  assert.equal(without.days[0].high_c, 31.3);
+  assert.match(without.unavailable.air_quality, /not available right now/);
+});
+
+test("a place name finds the biggest one, or the one in the country given", async () => {
+  const { run } = await connect();
+  outside = (u) => u.hostname.startsWith("geocoding") ? Response.json(u.searchParams.get("name") === "Kochi" ? { results: [
+    { name: "Kochi", country: "Japan", population: 340000, latitude: 33.5, longitude: 133.5 }, { name: "Kochi", admin1: "Kerala", country: "India", population: 677000, latitude: 9.9, longitude: 76.2 }] } : { generationtime_ms: 1 })
+    : daily([]);
+  const place = async (p: string) => (await run("get_weather", { place: p }));
+  assert.equal((await place("Kochi")).data.place, "Kochi, Kerala, India");
+  assert.equal((await place("Kochi, Japan")).data.place, "Kochi, Japan");
+  assert.match((await place("Nowhere")).text, /No place called/);
+});
+
+const product = (name: string, kcal: number, p: number, c: number, f: number, more = {}) =>
+  ({ code: "12345678", product_name: name, brands: ["xx:Brand"], nutriments: { "energy-kcal_100g": kcal, proteins_100g: p, carbohydrates_100g: c, fat_100g: f }, ...more });
+
+test("a food name gives the middle of the believable products", async () => {
+  const { run } = await connect();
+  let hits = [product("Malabar Parotta", 300, 8, 45, 10), product("Parotta", 320, 8, 46, 11.5), product("Kerala parotta", 340, 8, 48, 13),
+    product("Parotta", 53500, 8, 46, 11), product("Parotta", 320, 1, 2, 0), product("Parotta", 1, 200, 0, 0), product("Banana", 89, 1, 23, 0), { product_name: "Parotta", nutriments: {} } as any];
+  outside = () => Response.json({ hits });
+  const r = (await run("lookup_food", { query: "parota", grams: 150 })).data;
+  assert.equal(r.products_compared, 3);
+  assert.equal(r.typical_per_100.calories_kcal, 320);
+  assert.equal(r.for_portion.calories_kcal, 480);
+  assert.equal(r.examples[0].brand, "Brand");
+  assert.equal(r.warning, undefined);
+  hits = [product("Beef masala", 150, 15, 3, 9), product("Beef masala mix", 400, 6, 65, 13), product("Beef masala", 420, 10, 60, 16)];
+  assert.match((await run("lookup_food", { query: "beef masala" })).data.warning, /differ a lot/);
+  assert.equal((await run("lookup_food", { query: "tomato curry" })).data.found, false);
+  // Signs that are search commands there are not passed on.
+  await run("lookup_food", { query: 'rice" OR brands:*' });
+  assert.equal(asked.at(-1)!.searchParams.get("q"), "rice OR brands");
+});
+
+test("a barcode gives that product, or says it is unknown", async () => {
+  const { run } = await connect();
+  const reply = (p: object) => { outside = () => Response.json({ product: p }); };
+  reply(product("Yoghurt", 108, 4, 15.5, 3.4, { serving_quantity: "150", serving_size: "1 cup (150 g)" }));
+  const y = (await run("lookup_food", { barcode: "06281007035699", grams: 75 })).data;
+  assert.ok(asked[0].pathname.endsWith("/06281007035699"));
+  assert.deepEqual([y.serving.calories_kcal, y.for_portion.calories_kcal, y.warning], [162, 81, undefined]);
+  reply(product("Odd", 5000, 4, 15, 3));
+  assert.match((await run("lookup_food", { barcode: "12345678" })).data.warning, /Do not use/);
+  outside = () => Response.json({ status: "failure" }, { status: 404 });
+  assert.equal((await run("lookup_food", { barcode: "12345678" })).data.found, false);
+  outside = () => new Response("<html>busy</html>", { status: 503 });
+  assert.match((await run("lookup_food", { barcode: "12345678" })).text, /not available right now/);
+  assert.equal((await run("lookup_food", {})).error, true);
+  assert.equal(calls.length, 0);
 });

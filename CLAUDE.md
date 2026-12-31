@@ -8,6 +8,7 @@ The GitHub repo is public: never commit secrets or health data.
 - `api/index.ts`: the one Vercel function, routes by path (`vercel.json` rewrites)
 - `src/oauth.ts`: stateless OAuth server in front of Google login. Tokens are encrypted JWTs, so there is no database
 - `src/health.ts`: Google Health API v4 client (the Fitbit Web API is shut down)
+- `src/outside.ts`: weather (Open-Meteo) and food facts (Open Food Facts). No keys, and nothing about the user is sent
 - `src/mcp.ts`: the tools
 - `test/server.test.ts`: end-to-end tests with a real MCP client and a fake Google
 - Check with `npm install && npm run typecheck && npm test`
@@ -15,8 +16,9 @@ The GitHub repo is public: never commit secrets or health data.
 - Env vars are in `.env.example`; real values live only in Vercel
 
 ## State
-- Version 1.2.1 makes the server sturdier: rate limiting with retries for reads, partial-wear days, naps kept apart, and clearer answers when a write is unsure. 9 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
-- Tested with real data on 2026-12-31: awakening times, food and water log, edit and delete.
+- Version 1.2.1 makes the server sturdier: rate limiting with retries for reads, partial-wear days, naps kept apart, and clearer answers when a write is unsure. 
+- Version 1.3.0 adds `get_energy_balance`, `compare_periods`, `get_weather` and `lookup_food`: 13 read tools and 5 write tools (food and water only). Check `git log origin/main` to see whether it has been pushed and is live.
+- Tested with real data on 2026-12-31 through a local server: every tool except GPS routes and mindfulness. Not tested on Vercel until it is deployed.
 - Not tested with real data yet: out-of-bed times, GPS routes, mindfulness (no sessions recorded yet), ChatGPT.
 - If the Google app is in Testing status, the login ends every 7 days. Publishing it to "In production" avoids that.
 
@@ -41,6 +43,10 @@ The GitHub repo is public: never commit secrets or health data.
 - Steps and distance only exist while the band is worn, so a short day looks inactive. Google fills unworn hours with resting calories (but not before the first use of the band). `wear_hours` counts hours with a heart-rate reading; under 20 is `partial_wear`, and those totals are kept out of baselines.
 - `reconcile` has no documented order: sort results yourself.
 
+## Outside services
+- Open Food Facts is written by volunteers and has impossible values (53,500 kcal per 100 g). `wrong()` drops them, and names use the median of several products. Its v2 search is often down: use search.openfoodfacts.org for names and v3 for barcodes. It can answer with a web page instead of JSON. Coverage of Almarai products is poor.
+- Open-Meteo air quality is hourly only, from a model, and reaches 4 days ahead. Its weather code can say clear on a day with rain.
+
 ## Other ideas
-Planned next: food lookup by barcode and name (Open Food Facts, no key; the owner does not want USDA), weather and air quality (Open-Meteo), calories eaten vs burned, compare two periods. Do not use the Strava API.
+The owner does not want USDA. Do not use the Strava API.
 Later: move to MCP SDK v2 (v1 gets fixes until at least late January 2027), structured output, last sync time and battery (`pairedDevices`), VO2 max, pace and elevation for workouts, log weight, one-day timeline, saved regular meals (needs a small database), weekly review prompt.
