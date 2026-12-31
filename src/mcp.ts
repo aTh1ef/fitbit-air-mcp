@@ -24,7 +24,7 @@ function resolve(a: { start_date?: string; end_date?: string }, maxDays: number)
 
 async function reply(work: () => Promise<Record<string, unknown>>) {
   try {
-    const data = { today: health.today(), timezone: health.TZ(), ...(await work()) };
+    const data = { today: health.today(), timezone: health.TZ(), ...(await health.withBudget(work)) };
     return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
   } catch (e) {
     return { isError: true, content: [{ type: "text" as const, text: e instanceof Error ? e.message : "Unknown error" }] };
@@ -46,7 +46,7 @@ function build(token: string): McpServer {
     description: [
       "One row per day: steps, distance, calories burned, active zone minutes, night sleep and naps, resting heart rate, HRV, SpO2, breathing rate and skin temperature. Days with no data are left out.",
       "so_far marks today, whose totals are still growing: never compare it with the baseline or put it in averages.",
-      "wear_hours is how many hours the band had a heart-rate reading. partial_wear marks days under 20 hours, whose steps, distance, calories and active zone minutes are too low, so say so instead of calling the day inactive.",
+      "wear_hours is how many hours the band had a heart-rate reading. partial_wear marks days under 20 hours: steps, distance and active zone minutes are too low, and calories may be partly Google's estimate of resting burn, so say so instead of calling the day inactive.",
       "baseline holds the user's own average over the 7 and 30 days before baseline.before, which is the last complete day: compare that day with it to spot anything unusual. Partial-wear days are left out of the activity averages. days_7d and days_30d say how many days had data, so call a baseline from only a few days rough. Up to 90 days.",
     ].join(" "),
     inputSchema: range, annotations: readOnly,

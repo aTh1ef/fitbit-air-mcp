@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { UnsecuredJWT } from "jose";
 import app from "../api/index.js";
-import { localMidnight } from "../src/health.js";
+import { limits, localMidnight } from "../src/health.js";
 
 Object.assign(process.env, {
   GOOGLE_CLIENT_ID: "gid", GOOGLE_CLIENT_SECRET: "gsecret", AUTH_SECRET: "test-secret",
@@ -14,8 +14,8 @@ Object.assign(process.env, {
 const BASE = "https://fit.example.com";
 const CLAUDE = "https://claude.ai/api/mcp/auth_callback";
 let email: string, refreshFails: boolean, calls: { url: URL; body: any }[];
-let store: Map<string, any>, failOn: (method: string, path: string, body: any) => Response | void;
-beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; sleepTimes = true; wornHours = 22; nap = false; brokenFood = false; delete process.env.READ_ONLY; });
+let store: Map<string, any>, failOn: (method: string, path: string, body: any, signal: AbortSignal) => Response | void | Promise<Response | void>;
+beforeEach(() => { email = "me@gmail.com"; refreshFails = false; calls = []; store = new Map(); failOn = () => {}; sleepTimes = true; wornHours = 22; nap = false; brokenFood = false; delete process.env.READ_ONLY; Object.assign(limits, { total: 50_000, attempt: 20_000, write: 3_000, perSecond: 1000 }); });
 
 let sleepTimes = true, wornHours = 22, nap = false, brokenFood = false;
 const stage = (type: string, from: string, to: string) => ({ type, startTime: `2026-12-26T${from}:00Z`, startUtcOffset: "14400s", endTime: `2026-12-26T${to}:00Z`, endUtcOffset: "14400s" });
@@ -39,7 +39,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
   assert.equal(req.headers.get("authorization"), "Bearer g-access");
   const body = ["POST", "PATCH"].includes(req.method) ? await req.json() : null;
   calls.push({ url, body });
-  const failed = failOn(req.method, url.pathname, body);
+  const failed = await failOn(req.method, url.pathname, body, req.signal);
   if (failed) return failed;
   const log = /^\/v4\/users\/me\/dataTypes\/((?:nutrition|hydration)-log)\/dataPoints(?:\/([\w-]+))?(:batchDelete)?$/.exec(url.pathname);
   if (log) {
@@ -64,6 +64,8 @@ globalThis.fetch = (async (input: any, init?: any) => {
   if (op === "rollUp" && type === "heart-rate" && body.windowSize === "3600s") {
     // The band was worn for the first wornHours hours of 27 Dec, local time.
     const hour = (h: number) => ({ startTime: new Date(Date.parse("2026-12-26T20:00:00Z") + h * 3600e3).toISOString(), heartRate: { beatsPerMinuteAvg: 70 } });
+    // Like Google: more than 14 days of hourly windows is refused.
+    if (Date.parse(body.range.endTime) - Date.parse(body.range.startTime) > 14 * 864e5) return Response.json({ error: { message: "Invalid argument in request." } }, { status: 400 });
     const inRange = (x: any) => x.startTime >= body.range.startTime && x.startTime < body.range.endTime;
     return Response.json({ rollupDataPoints: [...Array.from({ length: wornHours }, (_, h) => hour(h)), { startTime: "2026-12-27T20:00:00.000Z" }].filter(inRange) });
   }
@@ -297,6 +299,8 @@ test("half-finished writes are reported, and never retried", async () => {
   failOn = (m, _p, b) => { if (m === "POST" && b.nutritionLog && ++posts === 1) return Response.json({ error: { message: "bad" } }, { status: 400 }); };
   assert.equal((await run("log_food", { meal: "dinner", foods: [biryani] })).error, true);
   failOn = (_m, p) => { if (p.endsWith(":batchDelete")) return down(); };
+  assert.match((await run("edit_food_log", { id: r.saved[0].id, meal: "lunch" })).data.problem, /may not have been deleted/);
+  failOn = (_m, p) => { if (p.endsWith(":batchDelete")) return Response.json({ error: { message: "no" } }, { status: 400 }); };
   assert.match((await run("edit_food_log", { id: r.saved[0].id, meal: "lunch" })).data.problem, /both now count/);
   failOn = (m, _p, b) => { if (m === "POST" && b.hydrationLog) return Response.json({ error: { message: "insufficient scopes" } }, { status: 403 }); };
   assert.match((await run("log_water", { water_ml: 250 })).text, /Reconnect and allow/);
@@ -357,7 +361,8 @@ test("sleep gives the times of awakenings, and says when they are missing", asyn
   assert.equal("awakenings" in (await run("get_sleep", night)).data.sleep[0], false);
 });
 
-test("the baseline covers the days before the last one", async () => {
+test("the baseline covers the days before the last one", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2027-02-01T08:00:00Z") });
   const { run } = await connect();
   // The only data is on the 27th, so it counts from the 28th on, and never towards its own baseline.
   const own = (await run("get_daily_summary", { start_date: "2026-12-27", end_date: "2026-12-27" })).data;
@@ -376,7 +381,8 @@ test("local midnight handles daylight saving", () => {
   process.env.TIMEZONE = "Asia/Dubai";
 });
 
-test("a short day is flagged and kept out of the activity baseline", async () => {
+test("a short day is flagged and kept out of the activity baseline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2027-02-01T08:00:00Z") });
   const { run } = await connect();
   wornHours = 10;
   const s = (await run("get_daily_summary", { start_date: "2027-01-10", end_date: "2027-01-10" })).data;
@@ -384,6 +390,12 @@ test("a short day is flagged and kept out of the activity baseline", async () =>
   assert.deepEqual(s.baseline.metrics.resting_hr_bpm, { avg_30d: 58, days_30d: 1 });
   const day = (await run("get_daily_summary", { start_date: "2026-12-27", end_date: "2026-12-27" })).data.days[0];
   assert.deepEqual([day.wear_hours, day.partial_wear], [10, true]);
+  // If Google refuses the wear hours, the rest of the summary still comes back.
+  failOn = (_m, p, b) => { if (p.includes("heart-rate") && b?.windowSize === "3600s") return Response.json({ error: { message: "no" } }, { status: 400 }); };
+  const without = (await run("get_daily_summary", { start_date: "2026-12-27", end_date: "2026-12-27" })).data;
+  assert.equal(without.days[0].steps, 8123);
+  assert.equal(without.days[0].wear_hours, undefined);
+  assert.match(without.unavailable.wear_hours, /400/);
 });
 
 test("today is not compared with the baseline", async () => {
@@ -410,4 +422,111 @@ test("odd data does not break a reply", async () => {
   assert.equal(food.data.daily_totals[0].calories_eaten_kcal, 550.5);
   const one = (await run("get_workout_route", { workout_id: "456" })).data;
   assert.deepEqual(one.route, [{ time: "2026-12-27 18:00:00", lat: 25.2, lon: 55.3 }]);
+});
+
+const day27 = { start_date: "2026-12-27", end_date: "2026-12-27" };
+const refuse = () => Response.json({ error: { message: "no" } }, { status: 400 });
+/** A request Google never answers: it ends only when the server gives up. */
+const hang = (signal: AbortSignal) => new Promise<never>((_, no) => signal.addEventListener("abort", () => no(signal.reason)));
+
+test("a food entry with only a name does not break the food log", async () => {
+  const { run } = await connect();
+  const entry = (more: object) => ({ nutritionLog: { interval: { civilStartTime: at(27, 13) }, foodDisplayName: "Tea", ...more } });
+  let list = [entry({})];
+  failOn = (_m, p) => { if (p.endsWith("nutrition-log/dataPoints:reconcile")) return Response.json({ dataPoints: list }); };
+  assert.deepEqual((await run("get_nutrition", day27)).data.daily_totals, [{ date: "2026-12-27", food_entries: 1, water_ml: 500 }]);
+  list = [entry({}), entry({ energy: { kcal: 90 } })];
+  assert.deepEqual((await run("get_nutrition", day27)).data.daily_totals[0].partial_totals, ["calories_eaten_kcal"]);
+});
+
+test("a read that hangs still leaves the rest of the answer", async () => {
+  const { run } = await connect();
+  Object.assign(limits, { total: 900, attempt: 250 });
+  failOn = (_m, p, _b, signal) => { if (p.includes("resting-heart-rate")) return hang(signal); };
+  const t0 = performance.now();
+  const s = (await run("get_daily_summary", day27)).data;
+  assert.ok(performance.now() - t0 < 2500);
+  assert.equal(s.days[0].steps, 8123);
+  assert.ok(s.unavailable.resting_hr);
+});
+
+test("running out of time while logging says what was saved, maybe saved and not sent", async () => {
+  const { run } = await connect();
+  const foods = ["Rice", "Roti", "Dal"].map((name) => ({ name, calories_kcal: 100 }));
+  let posts = 0;
+  Object.assign(limits, { attempt: 150, write: 100 });
+  failOn = (_m, _p, b, signal) => { if (b?.nutritionLog && ++posts === 2) return hang(signal); };
+  const cut = (await run("log_food", { meal: "lunch", foods })).data;
+  assert.deepEqual([cut.saved.length, cut.maybe_saved, cut.not_saved, posts], [1, ["Roti"], ["Dal"], 2]);
+  posts = 0;
+  Object.assign(limits, { total: 500, attempt: 20_000, write: 400 });
+  failOn = async (_m, _p, b) => { if (b?.nutritionLog && ++posts) await new Promise((r) => setTimeout(r, 200)); };
+  const late = (await run("log_food", { meal: "lunch", foods })).data;
+  assert.deepEqual([late.saved.length, late.maybe_saved, late.not_saved, posts], [1, undefined, ["Roti", "Dal"], 1]);
+});
+
+test("only a total failure of the summary is an error", async () => {
+  const { run } = await connect();
+  failOn = (_m, p) => (p.includes("/sleep/") ? undefined : refuse());
+  const s = await run("get_daily_summary", day27);
+  assert.equal(s.error, false);
+  assert.equal(s.data.days[0].minutes_asleep, 400);
+  failOn = refuse;
+  assert.equal((await run("get_daily_summary", day27)).error, true);
+});
+
+test("an end date in the future does not put today in the baseline", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-27T12:00:00Z") });
+  const { run } = await connect();
+  const s = (await run("get_daily_summary", { start_date: "2026-12-26", end_date: "2026-12-31" })).data;
+  assert.deepEqual(s.baseline, { before: "2026-12-26", metrics: {} });
+  assert.equal(s.days[0].so_far, true);
+});
+
+test("workouts and mindfulness survive an entry without times", async () => {
+  const { run } = await connect();
+  failOn = (_m, p) => {
+    if (p.includes("/exercise/")) return Response.json({ dataPoints: [{ exercise: { exerciseType: "YOGA" } }] });
+    if (p.includes("/mindfulness-session/")) return Response.json({ dataPoints: [{ mindfulnessSession: {} }] });
+  };
+  assert.equal((await run("get_workouts", day27)).data.workouts[0].type, "YOGA");
+  assert.equal((await run("get_mindfulness", day27)).data.sessions.length, 1);
+});
+
+test("an edit keeps the old food until the new one is confirmed", async () => {
+  const { run } = await connect();
+  const id = (await run("log_food", { meal: "lunch", foods: [biryani] })).data.saved[0].id;
+  failOn = (m, _p, b) => { if (m === "POST" && b.nutritionLog) return Response.json({ done: false, name: "operations/1" }); };
+  const r = (await run("edit_food_log", { id, calories_kcal: 640 })).data;
+  assert.match(r.problem, /old one \(.+\) is kept/);
+  assert.equal(entries("nutritionLog")[0].energy.kcal, 650);
+});
+
+test("no active zone minutes is 0 on a full day and missing on a short one", async () => {
+  const { run } = await connect();
+  failOn = (_m, p) => { if (p.includes("active-zone-minutes")) return Response.json({}); };
+  assert.equal((await run("get_daily_summary", day27)).data.days[0].active_zone_minutes, 0);
+  wornHours = 10;
+  assert.equal((await run("get_daily_summary", day27)).data.days[0].active_zone_minutes, undefined);
+});
+
+test("wear hours still work when the clocks go back", async () => {
+  process.env.TIMEZONE = "Europe/London";
+  try {
+    const { run } = await connect();
+    // Every start day, so that some request always contains the 25-hour day.
+    for (const end of ["2026-10-26", "2026-10-31", "2026-11-05"])
+      assert.equal((await run("get_daily_summary", { start_date: end, end_date: end })).data.unavailable.wear_hours, undefined, end);
+  } finally { process.env.TIMEZONE = "Asia/Dubai"; }
+});
+
+test("requests keep to Google's rate", async () => {
+  const { run } = await connect();
+  limits.perSecond = 10;
+  calls = [];
+  const t0 = performance.now();
+  await run("get_daily_summary", day27);
+  // The first 10 may go at once, the rest at 10 a second.
+  assert.ok(calls.length > 12);
+  assert.ok(performance.now() - t0 >= ((calls.length - 11) / 10) * 1000);
 });

@@ -34,11 +34,13 @@ The GitHub repo is public: never commit secrets or health data.
 - `shortAwakenings` are separate from the AWAKE stages and can overlap other stages. `outOfBedSegments` has the same shape as a stage: start and end times with UTC offsets. There is no sleep score field.
 - Skin temperature baseline is the string "NaN" for the first nights.
 - Steps and distance have 1440 readings a day, mostly zeros. Int64 values come back as strings.
-- Limits: 5 requests a second and 300 a minute per user. `turn()` in health.ts keeps to that.
+- Limits: 300 requests a minute per user; Google's docs also mention 5 a second (2.5 for unverified apps). `turn()` in health.ts keeps to 5 a second, per server instance.
+- Every tool call has a 50 second budget (`withBudget`), because Vercel stops at 60 and loses the answer. A save that cannot start in time is `not_saved`; one cut off midway is `maybe_saved`.
+- Heart rate, active minutes and total calories allow 14 days per roll-up request, to the hour. Other types allow 90.
 - Active zone minutes already count cardio and peak minutes double, so adding the three zones gives the app's total.
-- Calories, steps and distance only exist while the band is worn, so a short day looks inactive. `wear_hours` counts hours with a heart-rate reading; under 20 is `partial_wear`, and those totals are kept out of baselines.
+- Steps and distance only exist while the band is worn, so a short day looks inactive. Google fills unworn hours with resting calories (but not before the first use of the band). `wear_hours` counts hours with a heart-rate reading; under 20 is `partial_wear`, and those totals are kept out of baselines.
 - `reconcile` has no documented order: sort results yourself.
 
 ## Other ideas
-Planned next: food lookup (USDA FoodData Central, Open Food Facts), weather and air quality (Open-Meteo), calories eaten vs burned, compare two periods. Do not use the Strava API.
-Later: move to MCP SDK v2 (v1 gets fixes until about late January 2027), structured output, last sync time and battery (`pairedDevices`), VO2 max, pace and elevation for workouts, log weight, one-day timeline, saved regular meals (needs a small database), weekly review prompt.
+Planned next: food lookup by barcode and name (Open Food Facts, no key; the owner does not want USDA), weather and air quality (Open-Meteo), calories eaten vs burned, compare two periods. Do not use the Strava API.
+Later: move to MCP SDK v2 (v1 gets fixes until at least late January 2027), structured output, last sync time and battery (`pairedDevices`), VO2 max, pace and elevation for workouts, log weight, one-day timeline, saved regular meals (needs a small database), weekly review prompt.

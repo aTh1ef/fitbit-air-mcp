@@ -1,5 +1,6 @@
 // Client for the Google Health API v4, which serves Fitbit data.
 // The only writes are food and water, and only to entries this app created.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { env } from "./oauth.js";
 
 const HOST = "https://health.googleapis.com";
@@ -66,25 +67,38 @@ export class GoogleError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-// Google allows 5 requests a second per user. Keep to that, with at most 4 at once.
-const PER_SECOND = 5;
+/** Time limits in ms, and Google's rate of 5 requests a second per user. Tests change these. */
+export const limits = { total: 50_000, attempt: 20_000, write: 3_000, perSecond: 5 };
 const AT_ONCE = 4;
-let tokens = PER_SECOND;
-let filled = Date.now();
+let tokens = limits.perSecond;
+let filled = performance.now();
 let running = 0;
 const waiting: (() => void)[] = [];
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function turn<T>(work: () => Promise<T>): Promise<T> {
+// Vercel stops the function at 60 seconds and the whole answer is lost, so stop earlier and give what there is.
+const budget = new AsyncLocalStorage<number>();
+/** Runs one tool call with a time budget. */
+export const withBudget = <T>(work: () => Promise<T>) => budget.run(performance.now() + limits.total, work);
+const timeLeft = () => (budget.getStore() ?? Infinity) - performance.now();
+
+/** Out of time before the request was sent, so Google never saw it. */
+class NotSent extends Error {
+  constructor() { super("Ran out of time before this could be sent to Google. Ask for less at once, or try again."); }
+}
+
+/** Waits for a free slot and Google's rate limit. Gives up if less than `need` ms would be left. */
+async function turn<T>(need: number, work: () => Promise<T>): Promise<T> {
   if (running < AT_ONCE) running++;
   else await new Promise<void>((r) => waiting.push(r)); // The slot is handed over, so running stays the same.
   try {
     for (;;) {
-      const now = Date.now();
-      tokens = Math.min(PER_SECOND, tokens + ((now - filled) / 1000) * PER_SECOND);
+      if (timeLeft() < need) throw new NotSent();
+      const now = performance.now();
+      tokens = Math.min(limits.perSecond, tokens + ((now - filled) / 1000) * limits.perSecond);
       filled = now;
       if (tokens >= 1) break;
-      await pause(((1 - tokens) / PER_SECOND) * 1000);
+      await pause(((1 - tokens) / limits.perSecond) * 1000);
     }
     tokens--;
     return await work();
@@ -97,6 +111,12 @@ async function turn<T>(work: () => Promise<T>): Promise<T> {
 
 /** Busy or briefly down: worth asking again, but only for reads. */
 const TRANSIENT = new Set([429, 500, 502, 503, 504]);
+/** How long to wait before asking again, or undefined when there is no time for it. */
+function retryIn(attempt: number, after?: string | null): number | undefined {
+  const asked = after ? Number(after) * 1000 || Date.parse(after) - Date.now() : 0;
+  const ms = Math.max(asked > 0 ? asked : 0, 300 * 3 ** attempt + Math.random() * 200);
+  return ms <= 10_000 && timeLeft() > ms + 1000 ? ms : undefined;
+}
 
 async function send(token: string, path: string, body?: Json, method = body ? "POST" : "GET", retry = false): Promise<Response> {
   // Mindfulness sessions are only in Google's beta version of the API.
@@ -105,22 +125,23 @@ async function send(token: string, path: string, body?: Json, method = body ? "P
     const last = !retry || attempt === 2;
     let res: Response;
     try {
-      res = await turn(() => fetch(`${HOST}/${version}/users/me/dataTypes/${path}`, {
+      res = await turn(retry ? 1 : limits.write, () => fetch(`${HOST}/${version}/users/me/dataTypes/${path}`, {
         method,
         headers: { authorization: `Bearer ${token}`, ...(body && { "content-type": "application/json" }) },
         body: body && JSON.stringify(body),
-        signal: AbortSignal.timeout(20_000),
+        signal: AbortSignal.timeout(Math.ceil(Math.min(limits.attempt, timeLeft()))),
       }));
     } catch (e) {
-      if (last) throw e;
-      await pause(300 * 3 ** attempt + Math.random() * 200);
+      const wait = last || e instanceof NotSent ? undefined : retryIn(attempt);
+      if (wait === undefined) throw e;
+      await pause(wait);
       continue;
     }
     if (res.ok) return res;
     const data = (await res.json().catch(() => ({}))) as Json;
-    if (!last && TRANSIENT.has(res.status)) {
-      const after = Number(res.headers.get("retry-after"));
-      await pause(after > 0 && after <= 3 ? after * 1000 : 300 * 3 ** attempt + Math.random() * 200);
+    const wait = !last && TRANSIENT.has(res.status) ? retryIn(attempt, res.headers.get("retry-after")) : undefined;
+    if (wait !== undefined) {
+      await pause(wait);
       continue;
     }
     const hint = res.status === 403 ? " (Reconnect and allow every permission on Google's screen.)"
@@ -173,8 +194,8 @@ async function dailyTotals(token: string, type: string, start: string, end: stri
 /** Hours of each local day with any heart-rate reading: how long the band was worn. */
 async function wearHours(token: string, start: string, end: string): Promise<Record<string, number>> {
   const chunks: [string, string][] = [];
-  // 30 days of hourly windows is 720, well within one page.
-  for (let from = start; from <= end; from = addDays(from, 30)) chunks.push([from, addDays(from, 30) <= end ? addDays(from, 30) : addDays(end, 1)]);
+  // Google allows 14 days of heart rate per request, to the hour. 13 leaves room for the extra hour when clocks go back.
+  for (let from = start; from <= end; from = addDays(from, 13)) chunks.push([from, addDays(from, 13) <= end ? addDays(from, 13) : addDays(end, 1)]);
   const pages = await Promise.all(chunks.map(([from, to]) =>
     call(token, "heart-rate/dataPoints:rollUp", { range: { startTime: localMidnight(from), endTime: localMidnight(to) }, windowSize: "3600s" })));
   const hours: Record<string, number> = {};
@@ -212,7 +233,9 @@ function baseline(days: Record<string, Json>, before: string) {
   return { before, metrics: out };
 }
 
-export async function dailySummary(token: string, firstDay: string, end: string) {
+export async function dailySummary(token: string, firstDay: string, lastDay: string) {
+  // "This week" can end in the future: there is nothing to read after today.
+  const end = lastDay > today() ? today() : lastDay;
   // Compare the last complete day: today is still growing.
   const before = end === today() ? addDays(end, -1) : end;
   // Read far enough back for the baseline, even when fewer days were asked for.
@@ -255,20 +278,24 @@ export async function dailySummary(token: string, firstDay: string, end: string)
       }
     }),
   };
-  const wear = wearHours(token, start, end);
+  // Caught at once: an error left waiting would crash the server as an unhandled rejection.
+  const wear = wearHours(token, start, end).catch((e) => void (unavailable.wear_hours = String(e?.message ?? e)));
   const names = Object.keys(jobs);
   const results = await Promise.allSettled(Object.values(jobs));
   results.forEach((r, i) => {
     if (r.status === "rejected") unavailable[names[i]] = String(r.reason?.message ?? r.reason);
   });
-  if (Object.keys(unavailable).length === names.length) throw new Error(Object.values(unavailable)[0]);
+  // Count failed jobs, not messages: wear_hours can add a message of its own.
+  if (results.every((r) => r.status === "rejected")) throw new Error(unavailable[names[0]]);
   const withData = Object.values(days).filter((d) => Object.keys(d).length > 1);
-  const hours = await wear.catch((e) => void (unavailable.wear_hours = String(e?.message ?? e)));
+  const hours = await wear;
   for (const d of withData) {
     if (d.date === today()) d.so_far = true;
     else if (hours) {
       d.wear_hours = hours[d.date] ?? 0;
       if (d.wear_hours < FULL_DAY_HOURS) d.partial_wear = true;
+      // Google leaves the day out when there were none. On a full day that means 0, not missing.
+      else if (!unavailable.active_zone_minutes) d.active_zone_minutes ??= 0;
     }
   }
   const all = Object.values(days).filter((d) => d.date >= firstDay);
@@ -332,7 +359,7 @@ export async function workouts(token: string, start: string, end: string) {
   const { points: list } = await points(token, "exercise", start, end);
   return list.map((e) => {
     const m = e.metricsSummary ?? {};
-    const seconds = e.activeDuration ? parseFloat(e.activeDuration) : (Date.parse(e.interval.endTime) - Date.parse(e.interval.startTime)) / 1000;
+    const seconds = e.activeDuration ? parseFloat(e.activeDuration) : (Date.parse(e.interval?.endTime) - Date.parse(e.interval?.startTime)) / 1000;
     return {
       id: e.id,
       has_gps: e.exerciseMetadata?.hasGps ?? false,
@@ -369,7 +396,7 @@ export async function heartRate(token: string, date: string, minutes: number) {
 
 /** Google's nutrient names that read better shorter, matching what log_food takes. */
 const NAMES: Record<string, string> = { DIETARY_FIBER: "fiber" };
-const TOTALLED = ["carbs_g", "fat_g", "protein_g", "fiber_g", "sugar_g"];
+const TOTALLED = ["calories_kcal", "carbs_g", "fat_g", "protein_g", "fiber_g", "sugar_g"];
 
 export async function nutrition(token: string, start: string, end: string) {
   const [food, water] = await Promise.all([points(token, "nutrition-log", start, end), points(token, "hydration-log", start, end)]);
@@ -412,10 +439,12 @@ export async function nutrition(token: string, start: string, end: string) {
     return item;
   });
   for (const [date, c] of Object.entries(counts)) {
-    days[date].food_entries = c.food_entries;
+    // An entry with only a name adds no totals, so its day may not exist yet.
+    const day = (days[date] ??= { date });
+    day.food_entries = c.food_entries;
     // A total that only some entries give is a floor, not the day's real amount.
     const partial = TOTALLED.filter((k) => c[k] && c[k] < c.food_entries);
-    if (partial.length) days[date].partial_totals = partial;
+    if (partial.length) day.partial_totals = partial.map((k) => (k === "calories_kcal" ? "calories_eaten_kcal" : k));
   }
   const drinks = water.points.map((w) => ({ id: w.id as string | undefined, time: when(w), water_ml: num(w.amountConsumed?.milliliters) }));
   for (const w of drinks) add(w.time, "water_ml", w.water_ml);
@@ -431,7 +460,7 @@ export async function mindfulness(token: string, start: string, end: string) {
   const { points: list } = await points(token, "mindfulness-session", start, end);
   return list.map((s) => ({
     start: local(s.interval, "start"),
-    duration_min: num((Date.parse(s.interval.endTime) - Date.parse(s.interval.startTime)) / 60_000),
+    duration_min: num((Date.parse(s.interval?.endTime) - Date.parse(s.interval?.startTime)) / 60_000),
     paused: s.pauseIntervals?.length ? true : undefined,
     hr_start_bpm: num(s.heartRateSummary?.startBeatsPerMinute),
     hr_avg_bpm: num(s.heartRateSummary?.averageBeatsPerMinute),
@@ -572,7 +601,7 @@ async function write(token: string, path: string, body: Json, method = "POST"): 
     op = await callOnce(token, path, body, method);
   } catch (e) {
     // A 4xx means Google refused it, so nothing was saved.
-    if (e instanceof GoogleError && e.status < 500) throw e;
+    if ((e instanceof GoogleError && e.status < 500) || e instanceof NotSent) throw e;
     throw new Unsure(`No clear answer from Google (${reason(e)}). It may or may not have been saved. Check get_nutrition before trying again.`);
   }
   if (op.error) throw new Error(`Google refused it: ${op.error.message ?? "unknown reason"}`);
@@ -661,10 +690,14 @@ export async function editFood(token: string, id: string, change: Partial<Food> 
   checkFood(food);
   const { startTime, endTime, startUtcOffset, endUtcOffset } = time ? instant(time) : old.interval;
   const newId = await write(token, `${TYPE.food}/dataPoints`, foodBody(food, meal ?? old.mealType ?? "SNACK", { startTime, endTime, startUtcOffset, endUtcOffset }));
+  // Without an id the new version is not certain, and deleting the old one now could lose both.
+  if (!newId)
+    return { updated: food, problem: `Google accepted the new version but has not confirmed it, so the old one (${id}) is kept. Check get_nutrition: once the new version is there, delete the old one. Do not edit it again.` };
   try {
     await remove(token, "food", [point.name]);
   } catch (e) {
-    return { updated: { id: newId, ...food }, problem: `The new version is saved, but the old one (${id}) could not be deleted, so both now count. Delete the old one. ${reason(e)}` };
+    const unclear = !(e instanceof NotSent) && !(e instanceof GoogleError && e.status < 500);
+    return { updated: { id: newId, ...food }, problem: `The new version is saved, but the old one (${id}) ${unclear ? "may not have been deleted. Check get_nutrition, and delete it if it is still there." : "could not be deleted, so both now count. Delete the old one."} ${reason(e)}` };
   }
-  return { updated: { id: newId, ...food }, note: newId ? "The entry has a new id." : NO_ID_YET };
+  return { updated: { id: newId, ...food }, note: "The entry has a new id." };
 }
